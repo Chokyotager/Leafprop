@@ -39,9 +39,11 @@ from torch.func import functional_call
 # ---------------------------------------------------------------------------
 
 def optht_sample(scores: torch.Tensor, cut: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-sync GPU sampler: p_t = min(1, alpha * scores_t), returns fixed-cap (idx, scale).
+    """Zero-sync systematic (cumsum) Horvitz-Thompson sampler: p_t = min(1, alpha * scores_t).
 
-    Selected indices get scale = 1 / p_t; unused cap slots get scale = 0 (no GPU->CPU sync).
+    Draws one uniform offset u ~ U[0, 1) and selects indices via searchsorted on cumsum(p).
+    Strictly unbiased (P(t selected) = p_t), exact count (no 4-sigma topk padding), and
+    negatively correlates nearby tokens for balanced per-example coverage.
     """
     n = scores.numel()
     target_k = max(1.0, n / cut)
@@ -49,16 +51,19 @@ def optht_sample(scores: torch.Tensor, cut: float) -> tuple[torch.Tensor, torch.
     s_norm = torch.where(s_max > 0, scores / s_max.clamp_min(1e-30), torch.zeros_like(scores))
     s_sum = s_norm.sum()
     alpha = torch.where(s_sum > 0, target_k / s_sum.clamp_min(1e-12), torch.zeros_like(s_sum))
-    for _ in range(3):
+    for _ in range(4):
         p = (alpha * s_norm).clamp_max(1.0)
         p_sum = p.sum()
         alpha = torch.where(p_sum > 0, alpha * (target_k / p_sum.clamp_min(1e-12)), alpha)
     p = (alpha * s_norm).clamp_max(1.0)
 
-    keep = (torch.rand_like(p) < p).to(torch.float32)
-    k_cap = min(n, int(target_k + 4.0 * math.sqrt(target_k)) + 16)
-    vals, idx = torch.topk(keep, k_cap, sorted=False)
-    scale = torch.where(vals > 0, 1.0 / p[idx].clamp_min(1e-12), torch.zeros_like(vals))
+    cs = p.cumsum(dim=0)
+    k_grid = min(n, int(math.ceil(target_k)) + 1)
+    u = torch.rand((), device=p.device, dtype=torch.float32)
+    grid = torch.arange(k_grid, device=p.device, dtype=torch.float32) + u
+    idx = torch.searchsorted(cs, grid, right=False).clamp_max(n - 1)
+    valid = grid < cs[-1]
+    scale = torch.where(valid, 1.0 / p[idx].clamp_min(1e-12), torch.zeros_like(grid))
     return idx, scale
 
 
@@ -458,6 +463,12 @@ class Leafprop(torch.optim.Optimizer):
                 self._wrapped.append((module, name, child, wrapped))
             else:
                 self._patch_model(child, full_name, min_dim, min_tokens, exclude, generic_types)
+
+    def set_cut(self, cut: float) -> None:
+        """Update the subsampling cut factor across all wrapped layers (e.g. for warmup)."""
+        self.cut = cut
+        for _, _, _, wrapped in self._wrapped:
+            wrapped.cut = cut
 
     def flush(self) -> None:
         """Materialize all deferred dW gradients into param.grad (call before external grad clipping)."""

@@ -4,7 +4,7 @@
 
 - **Exact forward pass & exact activation gradients (`dX`):** Only weight gradients (`dW`) — leaves of the autograd graph — are subsampled.
 - **Strictly unbiased** ($\mathbb{E}[\widehat{dW}] = dW$): Every weight remains 100% dense and receives a dense, unbiased gradient via Continuous Optimal Horvitz–Thompson importance sampling along the token or spatial-site contraction axis.
-- **Zero-sync & `torch.compile`-friendly:** Fixed-capacity GPU compaction (`torch.topk`) eliminates GPU → CPU `nonzero()` synchronisation and fuses cleanly under PyTorch Inductor.
+- **Zero-sync & `torch.compile`-friendly:** Systematic (`cumsum` + `searchsorted`) GPU sampling eliminates GPU → CPU `nonzero()` synchronisation and `topk` padding, fusing cleanly under PyTorch Inductor.
 - **Single file, zero dependencies:** Copy [leafprop.py](leafprop.py) directly into any project (`torch` only).
 
 ![Leafprop Benchmarks](docs/leafprop_benchmarks.svg)
@@ -83,9 +83,9 @@ Under FP16/BF16, the inverse-probability weight is split symmetrically as $1/\sq
 
 | Shape (`T=4096`, `M=4`) | Exact cuBLAS | Leafprop `8×` | Leafprop `12×` | Leafprop `16×` |
 | :--- | :---: | :---: | :---: | :---: |
-| `4096 × 4096` (7B square) | `9.55 ms` | `3.30 ms` (**`2.89×`**) | `2.64 ms` (**`3.61×`**) | `2.44 ms` (**`3.92×`**) |
-| `11008 × 4096` (7B MLP) | `23.73 ms` | `6.83 ms` (**`3.48×`**) | `5.05 ms` (**`4.70×`**) | `4.28 ms` (**`5.55×`**) |
-| `22016 × 4096` (7B `gate+up`) | `47.34 ms` | `13.26 ms` (**`3.57×`**) | `9.88 ms` (**`4.79×`**) | `8.16 ms` (**`5.80×`**) |
+| `4096 × 4096` (7B square) | `9.38 ms` | `2.96 ms` (**`3.17×`**) | `2.80 ms` (**`3.35×`**) | `2.79 ms` (**`3.36×`**) |
+| `11008 × 4096` (7B MLP) | `24.03 ms` | `5.81 ms` (**`4.13×`**) | `4.38 ms` (**`5.49×`**) | `3.77 ms` (**`6.38×`**) |
+| `22016 × 4096` (7B `gate+up`) | `47.33 ms` | `11.38 ms` (**`4.16×`**) | `8.26 ms` (**`5.73×`**) | `6.70 ms` (**`7.07×`**) |
 
 ### Depth Robustness on Pretrained 28-Layer `Qwen/Qwen3-0.6B` (all 196 Linear layers, `T=2048`, 30 AdamW steps)
 
