@@ -48,23 +48,29 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, 
             opt.zero_grad(set_to_none=True)
             upd = (step_idx[0] % opt.q_update_every) == 0
             leaf._update_q = upd
-            sn = 16 if N >= 256 else 1
-            sd = 16 if D >= 256 else 1
             for _ in range(accum):
                 if q is not None:
                     c = x @ q
                     g_lr = dy.t() @ c
-                    x_res = x[:, ::sd] - c @ q[::sd, :].t()
-                    s = dy[:, ::sn].float().norm(dim=-1) * x_res.float().norm(dim=-1)
+                    dy_norm = torch.linalg.vector_norm(dy, dim=-1, dtype=torch.float32)
+                    x_norm = torch.linalg.vector_norm(x, dim=-1, dtype=torch.float32)
+                    c_norm = torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32)
+                    s = dy_norm * (x_norm.square() - c_norm.square()).clamp_min(0.0).sqrt()
                     idx, sc = optht_sample(s, cut)
                     sr = sc.sqrt().unsqueeze(1)
                     x_p = x[idx] - c[idx] @ q.t()
                     leaf._buf.append(((dy[idx].float() * sr).to(dy.dtype), (x_p.float() * sr).to(dy.dtype)))
                     leaf._g_lr_box[0].append(g_lr)
                     if upd:
-                        leaf._g_lr_box[1] = x[::max(1, T // 128)]
+                        stride = max(1, T // 128)
+                        w_dy = dy_norm[::stride]
+                        w_dy = w_dy / w_dy.mean().clamp_min(1e-8)
+                        leaf._g_lr_box[1] = x[::stride].float() * w_dy.unsqueeze(1)
                 else:
-                    s = dy[:, ::sn].float().norm(dim=-1) * x[:, ::sd].float().norm(dim=-1)
+                    s = (
+                        torch.linalg.vector_norm(dy, dim=-1, dtype=torch.float32)
+                        * torch.linalg.vector_norm(x, dim=-1, dtype=torch.float32)
+                    )
                     idx, sc = optht_sample(s, cut)
                     sr = sc.sqrt().unsqueeze(1)
                     leaf._buf.append(((dy[idx].float() * sr).to(dy.dtype), (x[idx].float() * sr).to(dy.dtype)))

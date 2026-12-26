@@ -75,11 +75,11 @@ Most `dW` variance comes from a handful of high-energy activation directions in 
 \widehat{dW} = \underbrace{(dY^\top C)\, Q^\top}_{\text{exact across all } T \text{ tokens}} + \underbrace{\sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, X_{\perp, t}^\top}_{\text{unbiased OptHT on residual}}, \qquad \mathbb{E}[\widehat{dW}] = dY^\top X
 ```
 
-Because $`Q`$ is fixed before drawing $`z_t`$, the estimator remains **strictly unbiased** for any $`Q`$, while $`X_\perp`$ is materialised only on the selected rows $`t : z_t = 1`$. Every `q_update_every` steps (default `8`), $`Q`$ is refreshed on a 128-token slice via damped coupled Newton–Schulz orthonormalisation (pure matmuls, `torch.compile(fullgraph=True)` compatible). Set `deflate_rank=0` to recover pure OptHT (`r=0`) with maximum raw `dW` throughput on smaller widths.
+Because $`Q`$ is fixed before drawing $`z_t`$, the estimator remains **strictly unbiased** for any $`Q`$, while $`X_\perp`$ is materialised only on the selected rows $`t : z_t = 1`$. Every `q_update_every` steps (default `8`), $`Q`$ is refreshed on a 128-token slice weighted by $`\lVert dY_t \rVert_2`$ (targeting the variance-minimising covariance $`\sum_t \lVert dY_t \rVert_2^2 X_t X_t^\top`$) via damped coupled Newton–Schulz orthonormalisation (pure matmuls, `torch.compile(fullgraph=True)` compatible). Set `deflate_rank=0` to recover pure OptHT (`r=0`) with maximum raw `dW` throughput on smaller widths.
 
 ### 3. Continuous Optimal Horvitz–Thompson Residual Sampling
 
-To sample the residual $`dY^\top X_\perp`$, Leafprop scores each token or spatial site by $`s_t = \lVert dY_t \rVert_2 \lVert X_{\perp, t} \rVert_2`$ (using 1/16 strided channels for $`D \ge 256`$, subtracting $`C Q^\top`$ pointwise on the strided channels before squaring to avoid cancellation), reserves a uniform probability floor $`p_{\min} = \epsilon / c`$ ($`\epsilon = 0.05`$) to guarantee strictly positive support across all tokens even under strided scoring, and allocates the remaining $`(1 - \epsilon) T / c`$ budget via $`p_t = p_{\min} + \min(1 - p_{\min}, \alpha s_t)`$ in 4 GPU-only fixed-point iterations (falling back to uniform $`p_t = 1/c`$ if all strided scores vanish).
+To sample the residual $`dY^\top X_\perp`$, Leafprop computes exact full-channel coalesced norms $`\lVert dY_t \rVert_2`$ and exact Pythagorean residual norms $`\lVert X_{\perp, t} \rVert_2 = \sqrt{\max(0, \lVert X_t \rVert_2^2 - \lVert C_t \rVert_2^2)}`$ (faster than strided slicing on GPU memory and inspecting every channel with zero blind spots), scores each token by $`s_t = \lVert dY_t \rVert_2 \lVert X_{\perp, t} \rVert_2`$, reserves a uniform probability floor $`p_{\min} = \epsilon / c`$ ($`\epsilon = 0.05`$) to bound $`1/p_t \le c / \epsilon`$ and guarantee strictly positive support across all tokens, and allocates the remaining $`(1 - \epsilon) T / c`$ budget via $`p_t = p_{\min} + \min(1 - p_{\min}, \alpha s_t)`$ in 4 GPU-only fixed-point iterations (falling back to uniform $`p_t = 1/c`$ if all scores vanish).
 
 Under FP16/BF16, the inverse-probability weight is split symmetrically as $`1/\sqrt{p_t}`$ across both `dY_sel` and `X_sel` in FP32 before casting back, preventing `inv_p` overflow and `inf * 0` NaNs.
 
@@ -95,9 +95,9 @@ Under FP16/BF16, the inverse-probability weight is split symmetrically as $`1/\s
 
 | Shape (`T=4096`, `M=4`) | Exact cuBLAS | Deflated `12×` (`r=16`) | Deflated `16×` (`r=16`) | Deflated `24×` (`r=16`) | Pure OptHT `16×` (`r=0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `4096 × 4096` (7B square) | `9.46 ms` | `3.58 ms` (**`2.64×`**) | `3.46 ms` (**`2.73×`**) | `3.46 ms` (**`2.73×`**) | `2.90 ms` (**`3.26×`**) |
-| `11008 × 4096` (7B MLP) | `24.35 ms` | `6.45 ms` (**`3.77×`**) | `5.54 ms` (**`4.39×`**) | `4.63 ms` (**`5.26×`**) | `3.79 ms` (**`6.42×`**) |
-| `22016 × 4096` (7B `gate+up`) | `47.50 ms` | `11.72 ms` (**`4.05×`**) | `9.77 ms` (**`4.86×`**) | `7.96 ms` (**`5.97×`**) | `6.73 ms` (**`7.06×`**) |
+| `4096 × 4096` (7B square) | `9.61 ms` | `3.44 ms` (**`2.80×`**) | `3.43 ms` (**`2.80×`**) | `3.42 ms` (**`2.81×`**) | `2.76 ms` (**`3.49×`**) |
+| `11008 × 4096` (7B MLP) | `23.95 ms` | `6.22 ms` (**`3.85×`**) | `5.34 ms` (**`4.48×`**) | `4.42 ms` (**`5.42×`**) | `3.57 ms` (**`6.71×`**) |
+| `22016 × 4096` (7B `gate+up`) | `47.40 ms` | `11.21 ms` (**`4.23×`**) | `9.28 ms` (**`5.11×`**) | `7.50 ms` (**`6.32×`**) | `6.31 ms` (**`7.51×`**) |
 
 ### 2. End-to-End Deflated Leafprop (`r=16`, `torch.compile`, AMP BF16)
 

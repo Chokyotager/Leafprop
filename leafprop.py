@@ -49,8 +49,8 @@ def optht_sample(
     Reserves floor_frac of the budget uniformly (p_min = floor_frac * target_k / n) and
     allocates the remaining (1 - floor_frac) * target_k via p_t = p_min + min(1 - p_min, alpha * s_t),
     falling back to uniform p_t = target_k / n if all scores are zero. This guarantees strictly
-    positive support p_t >= p_min > 0 (restoring unconditional unbiasedness even under strided
-    scoring) and bounds 1/p_t <= cut / floor_frac.
+    positive support p_t >= p_min > 0 (preserving unconditional unbiasedness even if approximate
+    or near-zero scores are supplied) and bounds 1/p_t <= cut / floor_frac.
 
     Note: systematic cumsum+searchsorted sampling preserves exact marginal probabilities
     P(t selected) = p_t (unbiasedness), while introducing pairwise correlations between
@@ -170,11 +170,12 @@ class _LeafLinearFn(torch.autograd.Function):
                 c = x2_t @ q                             # [T, r]
                 g_lr = dy2.t() @ c                       # [N, r]
 
-                # Strided residual norm computed pointwise BEFORE squaring (avoids cancellation)
-                sn = 16 if n >= 256 else 1
-                sd = 16 if d >= 256 else 1
-                x_res_sub = x2_t[:, ::sd] - c @ q[::sd, :].t()
-                s = dy2[:, ::sn].float().norm(dim=-1) * x_res_sub.float().norm(dim=-1)
+                # Exact full-channel coalesced norms + exact Pythagorean residual norm
+                dy_norm = torch.linalg.vector_norm(dy2, dim=-1, dtype=torch.float32)
+                x_norm = torch.linalg.vector_norm(x2_t, dim=-1, dtype=torch.float32)
+                c_norm = torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32)
+                x_res_norm = (x_norm.square() - c_norm.square()).clamp_min(0.0).sqrt()
+                s = dy_norm * x_res_norm
 
                 idx, scale = optht_sample(s, cut)
                 s_root = scale.sqrt().unsqueeze(1)
@@ -186,20 +187,26 @@ class _LeafLinearFn(torch.autograd.Function):
                     defer_buf.append((dy_sel.detach(), x_sel.detach()))
                     g_lr_box[0].append(g_lr.detach())
                     if update_q:
-                        g_lr_box[1] = x2_t[::max(1, t // 128)].detach()
+                        stride = max(1, t // 128)
+                        w_dy = dy_norm[::stride]
+                        w_dy = w_dy / w_dy.mean().clamp_min(1e-8)
+                        g_lr_box[1] = (x2_t[::stride].float() * w_dy.unsqueeze(1)).detach()
                 else:
                     dw = torch.addmm(g_lr @ q.t(), dy_sel.t(), x_sel).to(weight.dtype)
 
-                    # Periodic subspace update for NEXT step (pure matmuls -> fullgraph torch.compile-safe)
+                    # Periodic ||dY||-weighted subspace update for NEXT step (fullgraph torch.compile-safe)
                     if update_q:
                         stride = max(1, t // 128)
-                        xs = x2_t[::stride].float()
+                        w_dy = dy_norm[::stride]
+                        w_dy = w_dy / w_dy.mean().clamp_min(1e-8)
+                        xs = x2_t[::stride].float() * w_dy.unsqueeze(1)
                         qn, valid = _ortho_ns(xs.t() @ (xs @ q_buf.float()))
                         q_buf.copy_(torch.where(valid, qn.to(q_buf.dtype), q_buf))
             else:
-                sn = 16 if n >= 256 else 1
-                sd = 16 if d >= 256 else 1
-                s = dy2[:, ::sn].float().norm(dim=-1) * x2[:, ::sd].float().norm(dim=-1)
+                s = (
+                    torch.linalg.vector_norm(dy2, dim=-1, dtype=torch.float32)
+                    * torch.linalg.vector_norm(x2, dim=-1, dtype=torch.float32)
+                )
                 idx, scale = optht_sample(s, cut)
                 # Split sqrt(1/p) across both factors in FP32 to prevent FP16 overflow / inf*0 NaNs
                 s_root = scale.sqrt().unsqueeze(1)
