@@ -3,17 +3,17 @@
 <text x="20" y="28" font-size="16" font-weight="700" fill="#0f172a">Leafprop — Convergence Parity &amp; End-to-End Wall-Clock Speedup (Pure PyTorch + torch.compile)</text>
 <text x="20" y="45" font-size="11" fill="#64748b">Hardware: NVIDIA GeForce RTX 4070 · AMP BF16 (FP32 master weights) · Identical initial weights, batch order, and LR schedule</text>
 <rect x="16" y="58" width="466" height="236" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-<text x="30" y="81" font-size="12" font-weight="600" fill="#0f172a">NanoGPT 124M (C4) — vs. Steps</text>
-<line x1="70" y1="234.8" x2="464" y2="234.8" stroke="#e2e8f0" stroke-width="1"/>
-<text x="63" y="238.3" text-anchor="end" font-size="10" fill="#64748b">6.25</text>
-<line x1="70" y1="202.3" x2="464" y2="202.3" stroke="#e2e8f0" stroke-width="1"/>
-<text x="63" y="205.8" text-anchor="end" font-size="10" fill="#64748b">6.50</text>
-<line x1="70" y1="169.8" x2="464" y2="169.8" stroke="#e2e8f0" stroke-width="1"/>
-<text x="63" y="173.3" text-anchor="end" font-size="10" fill="#64748b">6.75</text>
-<line x1="70" y1="137.4" x2="464" y2="137.4" stroke="#e2e8f0" stroke-width="1"/>
-<text x="63" y="140.9" text-anchor="end" font-size="10" fill="#64748b">7</text>
-<line x1="70" y1="104.9" x2="464" y2="104.9" stroke="#e2e8f0" stroke-width="1"/>
-<text x="63" y="108.4" text-anchor="end" font-size="10" fill="#64748b">7.25</text>
+<text x="30" y="81" font-size="12" font-weight="600" fill="#0f172a">NanoGPT 124M (C4, 3-seed) — vs. Steps</text>
+<line x1="70" y1="241.3" x2="464" y2="241.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="63" y="244.8" text-anchor="end" font-size="10" fill="#64748b">6.25</text>
+<line x1="70" y1="210.4" x2="464" y2="210.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="63" y="213.9" text-anchor="end" font-size="10" fill="#64748b">6.50</text>
+<line x1="70" y1="179.5" x2="464" y2="179.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="63" y="183.0" text-anchor="end" font-size="10" fill="#64748b">6.75</text>
+<line x1="70" y1="148.7" x2="464" y2="148.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="63" y="152.2" text-anchor="end" font-size="10" fill="#64748b">7</text>
+<line x1="70" y1="117.8" x2="464" y2="117.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="63" y="121.3" text-anchor="end" font-size="10" fill="#64748b">7.25</text>
 <line x1="70.0" y1="94" x2="70.0" y2="250" stroke="#e2e8f0" stroke-width="1"/>
 <text x="70.0" y="265" text-anchor="middle" font-size="10" fill="#64748b">0</text>
 <line x1="165.6" y1="94" x2="165.6" y2="250" stroke="#e2e8f0" stroke-width="1"/>
@@ -28,79 +28,59 @@
 <line x1="70" y1="94" x2="70" y2="250" stroke="#334155" stroke-width="1.2"/>
 <text x="267.0" y="285" text-anchor="middle" font-size="11" fill="#334155">Optimiser steps</text>
 <text x="31" y="172.0" text-anchor="middle" font-size="11" fill="#334155" transform="rotate(-90 31 172.0)">Validation loss</text>
-<polyline fill="none" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3" points="108.3,113.2 146.5,165.1 184.8,189.3 223.0,206.2 261.3,218.5 299.5,226.2 337.8,233.4 376.0,237.6 414.3,240.2 452.5,240.5"/>
-<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="108.3,104.9 146.5,156.4 184.8,181.2 223.0,195.0 261.3,208.3 299.5,217.0 337.8,224.2 376.0,228.5 414.3,230.9 452.5,231.3"/>
-<circle cx="108.3" cy="113.2" r="2.3" fill="#475569"/>
-<circle cx="146.5" cy="165.1" r="2.3" fill="#475569"/>
-<circle cx="184.8" cy="189.3" r="2.3" fill="#475569"/>
-<circle cx="223.0" cy="206.2" r="2.3" fill="#475569"/>
-<circle cx="261.3" cy="218.5" r="2.3" fill="#475569"/>
-<circle cx="299.5" cy="226.2" r="2.3" fill="#475569"/>
-<circle cx="337.8" cy="233.4" r="2.3" fill="#475569"/>
-<circle cx="376.0" cy="237.6" r="2.3" fill="#475569"/>
-<circle cx="414.3" cy="240.2" r="2.3" fill="#475569"/>
-<circle cx="452.5" cy="240.5" r="2.3" fill="#475569"/>
-<circle cx="108.3" cy="104.9" r="2.6" fill="#2563eb"/>
-<circle cx="146.5" cy="156.4" r="2.6" fill="#2563eb"/>
-<circle cx="184.8" cy="181.2" r="2.6" fill="#2563eb"/>
-<circle cx="223.0" cy="195.0" r="2.6" fill="#2563eb"/>
-<circle cx="261.3" cy="208.3" r="2.6" fill="#2563eb"/>
-<circle cx="299.5" cy="217.0" r="2.6" fill="#2563eb"/>
-<circle cx="337.8" cy="224.2" r="2.6" fill="#2563eb"/>
-<circle cx="376.0" cy="228.5" r="2.6" fill="#2563eb"/>
-<circle cx="414.3" cy="230.9" r="2.6" fill="#2563eb"/>
-<circle cx="452.5" cy="231.3" r="2.6" fill="#2563eb"/>
+<polyline fill="none" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3" points="108.3,104.9 184.8,180.3 261.3,215.7 337.8,233.1 452.5,240.4"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="108.3,111.7 184.8,186.4 261.3,217.2 337.8,233.1 452.5,240.5"/>
+<circle cx="108.3" cy="104.9" r="2.3" fill="#475569"/>
+<circle cx="184.8" cy="180.3" r="2.3" fill="#475569"/>
+<circle cx="261.3" cy="215.7" r="2.3" fill="#475569"/>
+<circle cx="337.8" cy="233.1" r="2.3" fill="#475569"/>
+<circle cx="452.5" cy="240.4" r="2.3" fill="#475569"/>
+<circle cx="108.3" cy="111.7" r="2.6" fill="#2563eb"/>
+<circle cx="184.8" cy="186.4" r="2.6" fill="#2563eb"/>
+<circle cx="261.3" cy="217.2" r="2.6" fill="#2563eb"/>
+<circle cx="337.8" cy="233.1" r="2.6" fill="#2563eb"/>
+<circle cx="452.5" cy="240.5" r="2.6" fill="#2563eb"/>
 <rect x="272" y="102" width="186" height="38" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#e2e8f0"/>
 <line x1="280" y1="115" x2="298" y2="115" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3"/>
 <text x="304" y="118.5" font-size="10.5" fill="#0f172a">Exact AdamW</text>
 <line x1="280" y1="130" x2="298" y2="130" stroke="#2563eb" stroke-width="2.4"/>
 <text x="304" y="133.5" font-size="10.5" fill="#0f172a">Leafprop (r=64, cut=24)</text>
 <rect x="498" y="58" width="466" height="236" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-<text x="512" y="81" font-size="12" font-weight="600" fill="#0f172a">NanoGPT 124M (C4) — vs. Wall-Clock</text>
+<text x="512" y="81" font-size="12" font-weight="600" fill="#0f172a">NanoGPT 124M (C4, 3-seed) — vs. Wall-Clock</text>
 <rect x="836.8" y="67" width="115.2" height="20" rx="10" fill="#dbeafe"/>
 <text x="894.4" y="80.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">1.06x faster E2E</text>
-<line x1="552" y1="234.8" x2="946" y2="234.8" stroke="#e2e8f0" stroke-width="1"/>
-<text x="545" y="238.3" text-anchor="end" font-size="10" fill="#64748b">6.25</text>
-<line x1="552" y1="202.3" x2="946" y2="202.3" stroke="#e2e8f0" stroke-width="1"/>
-<text x="545" y="205.8" text-anchor="end" font-size="10" fill="#64748b">6.50</text>
-<line x1="552" y1="169.8" x2="946" y2="169.8" stroke="#e2e8f0" stroke-width="1"/>
-<text x="545" y="173.3" text-anchor="end" font-size="10" fill="#64748b">6.75</text>
-<line x1="552" y1="137.4" x2="946" y2="137.4" stroke="#e2e8f0" stroke-width="1"/>
-<text x="545" y="140.9" text-anchor="end" font-size="10" fill="#64748b">7</text>
-<line x1="552" y1="104.9" x2="946" y2="104.9" stroke="#e2e8f0" stroke-width="1"/>
-<text x="545" y="108.4" text-anchor="end" font-size="10" fill="#64748b">7.25</text>
+<line x1="552" y1="241.3" x2="946" y2="241.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="545" y="244.8" text-anchor="end" font-size="10" fill="#64748b">6.25</text>
+<line x1="552" y1="210.4" x2="946" y2="210.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="545" y="213.9" text-anchor="end" font-size="10" fill="#64748b">6.50</text>
+<line x1="552" y1="179.5" x2="946" y2="179.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="545" y="183.0" text-anchor="end" font-size="10" fill="#64748b">6.75</text>
+<line x1="552" y1="148.7" x2="946" y2="148.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="545" y="152.2" text-anchor="end" font-size="10" fill="#64748b">7</text>
+<line x1="552" y1="117.8" x2="946" y2="117.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="545" y="121.3" text-anchor="end" font-size="10" fill="#64748b">7.25</text>
 <line x1="552.0" y1="94" x2="552.0" y2="250" stroke="#e2e8f0" stroke-width="1"/>
 <text x="552.0" y="265" text-anchor="middle" font-size="10" fill="#64748b">0</text>
-<line x1="693.5" y1="94" x2="693.5" y2="250" stroke="#e2e8f0" stroke-width="1"/>
-<text x="693.5" y="265" text-anchor="middle" font-size="10" fill="#64748b">50</text>
-<line x1="835.0" y1="94" x2="835.0" y2="250" stroke="#e2e8f0" stroke-width="1"/>
-<text x="835.0" y="265" text-anchor="middle" font-size="10" fill="#64748b">100</text>
+<line x1="693.2" y1="94" x2="693.2" y2="250" stroke="#e2e8f0" stroke-width="1"/>
+<text x="693.2" y="265" text-anchor="middle" font-size="10" fill="#64748b">50</text>
+<line x1="834.4" y1="94" x2="834.4" y2="250" stroke="#e2e8f0" stroke-width="1"/>
+<text x="834.4" y="265" text-anchor="middle" font-size="10" fill="#64748b">100</text>
 <line x1="552" y1="250" x2="946" y2="250" stroke="#334155" stroke-width="1.2"/>
 <line x1="552" y1="94" x2="552" y2="250" stroke="#334155" stroke-width="1.2"/>
 <text x="749.0" y="285" text-anchor="middle" font-size="11" fill="#334155">Training wall-clock time (s)</text>
 <text x="513" y="172.0" text-anchor="middle" font-size="11" fill="#334155" transform="rotate(-90 513 172.0)">Validation loss</text>
-<polyline fill="none" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3" points="590.0,113.2 628.1,165.1 666.3,189.3 704.6,206.2 742.9,218.5 781.2,226.2 819.5,233.4 857.8,237.6 896.2,240.2 934.5,240.5"/>
-<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="590.2,104.9 626.1,156.4 662.1,181.2 698.1,195.0 734.1,208.3 770.2,217.0 806.2,224.2 842.3,228.5 878.3,230.9 914.4,231.3"/>
-<circle cx="590.0" cy="113.2" r="2.3" fill="#475569"/>
-<circle cx="628.1" cy="165.1" r="2.3" fill="#475569"/>
-<circle cx="666.3" cy="189.3" r="2.3" fill="#475569"/>
-<circle cx="704.6" cy="206.2" r="2.3" fill="#475569"/>
-<circle cx="742.9" cy="218.5" r="2.3" fill="#475569"/>
-<circle cx="781.2" cy="226.2" r="2.3" fill="#475569"/>
-<circle cx="819.5" cy="233.4" r="2.3" fill="#475569"/>
-<circle cx="857.8" cy="237.6" r="2.3" fill="#475569"/>
-<circle cx="896.2" cy="240.2" r="2.3" fill="#475569"/>
-<circle cx="934.5" cy="240.5" r="2.3" fill="#475569"/>
-<circle cx="590.2" cy="104.9" r="2.6" fill="#2563eb"/>
-<circle cx="626.1" cy="156.4" r="2.6" fill="#2563eb"/>
-<circle cx="662.1" cy="181.2" r="2.6" fill="#2563eb"/>
-<circle cx="698.1" cy="195.0" r="2.6" fill="#2563eb"/>
-<circle cx="734.1" cy="208.3" r="2.6" fill="#2563eb"/>
-<circle cx="770.2" cy="217.0" r="2.6" fill="#2563eb"/>
-<circle cx="806.2" cy="224.2" r="2.6" fill="#2563eb"/>
-<circle cx="842.3" cy="228.5" r="2.6" fill="#2563eb"/>
-<circle cx="878.3" cy="230.9" r="2.6" fill="#2563eb"/>
-<circle cx="914.4" cy="231.3" r="2.6" fill="#2563eb"/>
+<polyline fill="none" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3" points="590.3,104.9 666.8,180.3 743.3,215.7 819.8,233.1 934.5,240.4"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="588.7,111.7 661.1,186.4 733.5,217.2 805.9,233.1 914.0,240.5"/>
+<circle cx="590.3" cy="104.9" r="2.3" fill="#475569"/>
+<circle cx="666.8" cy="180.3" r="2.3" fill="#475569"/>
+<circle cx="743.3" cy="215.7" r="2.3" fill="#475569"/>
+<circle cx="819.8" cy="233.1" r="2.3" fill="#475569"/>
+<circle cx="934.5" cy="240.4" r="2.3" fill="#475569"/>
+<circle cx="588.7" cy="111.7" r="2.6" fill="#2563eb"/>
+<circle cx="661.1" cy="186.4" r="2.6" fill="#2563eb"/>
+<circle cx="733.5" cy="217.2" r="2.6" fill="#2563eb"/>
+<circle cx="805.9" cy="233.1" r="2.6" fill="#2563eb"/>
+<circle cx="914.0" cy="240.5" r="2.6" fill="#2563eb"/>
 <rect x="754" y="102" width="186" height="38" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#e2e8f0"/>
 <line x1="762" y1="115" x2="780" y2="115" stroke="#475569" stroke-width="2.1" stroke-dasharray="5,3"/>
 <text x="786" y="118.5" font-size="10.5" fill="#0f172a">Exact AdamW</text>

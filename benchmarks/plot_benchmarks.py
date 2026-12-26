@@ -206,7 +206,9 @@ def main():
     ng_sp = ng["meta"]["speedup"]
     ng_lbl = ng["leafprop"]["label"]
     ng_ds = ng["meta"]["dataset"].split()[0]
-    ng_prefix = f"NanoGPT {ng['meta']['params_m']:.0f}M ({ng_ds})"
+    ng_seeds = ng["meta"].get("seeds", 1)
+    ng_tag = f"{ng_ds}, {ng_seeds}-seed" if ng_seeds > 1 else ng_ds
+    ng_prefix = f"NanoGPT {ng['meta']['params_m']:.0f}M ({ng_tag})"
 
     parts.append(_line_panel(
         16, 58, 466, 236,

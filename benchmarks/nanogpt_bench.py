@@ -172,7 +172,7 @@ def run_one(
         opt.zero_grad(set_to_none=True)
         for _ in range(accum):
             w_mb += 1
-            x, y = get_batch(tr_tok, w_mb, bs, block_size)
+            x, y = get_batch(tr_tok, seed * 10000 + w_mb, bs, block_size)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1)) / float(accum)
             loss.backward()
@@ -201,7 +201,7 @@ def run_one(
         opt.zero_grad(set_to_none=True)
         for _ in range(accum):
             mb_id += 1
-            x, y = get_batch(tr_tok, mb_id, bs, block_size)
+            x, y = get_batch(tr_tok, seed * 10000 + mb_id, bs, block_size)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1)) / float(accum)
             loss.backward()
@@ -242,7 +242,7 @@ def main():
     p.add_argument("--val-bin", type=str, default=None)
     p.add_argument("--dataset-name", type=str, default=None)
     p.add_argument("--out", type=str, default="runs/nanogpt_trace.json")
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", type=int, nargs="+", default=[42])
     args = p.parse_args()
 
     use_compile = not args.no_compile
@@ -251,25 +251,50 @@ def main():
     if args.dataset_name:
         dname = args.dataset_name
 
-    torch.manual_seed(args.seed)
-    init_model = NanoGPT(vocab=vocab, block_size=args.block_size)
-    n_params = sum(p.numel() for p in init_model.parameters()) / 1e6
+    def _avg_runs(runs: list[dict]) -> dict:
+        n = len(runs)
+        n_pts = len(runs[0]["trace"])
+        avg_trace = [
+            {
+                "step": runs[0]["trace"][i]["step"],
+                "time_s": round(sum(r["trace"][i]["time_s"] for r in runs) / n, 3),
+                "val_loss": round(sum(r["trace"][i]["val_loss"] for r in runs) / n, 5),
+            }
+            for i in range(n_pts)
+        ]
+        return {
+            "label": runs[0]["label"],
+            "cut": runs[0]["cut"],
+            "time_s": sum(r["time_s"] for r in runs) / n,
+            "ms_per_step": sum(r["ms_per_step"] for r in runs) / n,
+            "trace": avg_trace,
+        }
+
+    ex_runs, lp_runs = [], []
+    n_params = 0.0
     tag = "torch.compile" if use_compile else "eager"
     tok_step = args.bs * args.accum * args.block_size
-    print(f"\n=== NanoGPT ({n_params:.1f}M params, {dname}, AMP BF16, T={tok_step}/step, {tag}) ===")
+    for seed in args.seeds:
+        torch.manual_seed(seed)
+        init_model = NanoGPT(vocab=vocab, block_size=args.block_size)
+        n_params = sum(p.numel() for p in init_model.parameters()) / 1e6
+        if seed == args.seeds[0]:
+            print(f"\n=== NanoGPT ({n_params:.1f}M params, {dname}, AMP BF16, T={tok_step}/step, {tag}, seeds={args.seeds}) ===")
+        ex_runs.append(run_one(
+            "Exact AdamW", init_model, tr_tok, va_tok,
+            cut=1.0, deflate_rank=0, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
+            bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=seed,
+        ))
+        lp_runs.append(run_one(
+            f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_tok, va_tok,
+            cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
+            bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=seed,
+        ))
 
-    res_ex = run_one(
-        "Exact AdamW", init_model, tr_tok, va_tok,
-        cut=1.0, deflate_rank=0, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
-        bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=args.seed,
-    )
-    res_lp = run_one(
-        f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_tok, va_tok,
-        cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
-        bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=args.seed,
-    )
+    res_ex = _avg_runs(ex_runs)
+    res_lp = _avg_runs(lp_runs)
     speedup = res_ex["time_s"] / res_lp["time_s"]
-    print(f"  --> E2E wall-clock speedup: {speedup:.2f}x  (val_loss delta at step {args.steps}: {res_lp['trace'][-1]['val_loss'] - res_ex['trace'][-1]['val_loss']:+.4f})")
+    print(f"  --> E2E wall-clock speedup ({len(args.seeds)}-seed): {speedup:.2f}x  (val_loss delta at step {args.steps}: {res_lp['trace'][-1]['val_loss'] - res_ex['trace'][-1]['val_loss']:+.4f})")
 
     out_path = root / args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,6 +305,7 @@ def main():
             "dataset": dname,
             "tokens_per_step": tok_step,
             "compile": use_compile,
+            "seeds": len(args.seeds),
             "speedup": round(speedup, 3),
         },
         "exact": res_ex,
