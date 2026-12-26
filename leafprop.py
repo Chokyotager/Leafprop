@@ -117,7 +117,7 @@ def _ortho_qr(z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 class _LeafLinearFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, q_buf, eta_buf, cut, min_tokens, defer_buf, g_lr_box, update_q):
+    def forward(ctx, x, weight, bias, q_buf, eta_buf, cut, min_tokens, defer_buf, g_lr_box, update_q, exact_dw):
         saved = [x, weight]
         if q_buf is not None:
             saved.append(q_buf)
@@ -127,7 +127,7 @@ class _LeafLinearFn(torch.autograd.Function):
         ctx.has_q = q_buf is not None
         ctx.has_eta = eta_buf is not None
         ctx.bias_dtype = None if bias is None else bias.dtype
-        ctx.cfg = (cut, min_tokens, defer_buf, g_lr_box, update_q)
+        ctx.cfg = (cut, min_tokens, defer_buf, g_lr_box, update_q, exact_dw)
         y = x @ weight.to(x.dtype).t()
         return y if bias is None else y + bias.to(x.dtype)
 
@@ -140,7 +140,7 @@ class _LeafLinearFn(torch.autograd.Function):
         if ctx.has_q:
             pos += 1
         eta_buf = st[pos] if ctx.has_eta else None
-        cut, min_tokens, defer_buf, g_lr_box, update_q = ctx.cfg
+        cut, min_tokens, defer_buf, g_lr_box, update_q, exact_dw = ctx.cfg
 
         dx = dy @ weight.to(dy.dtype) if ctx.needs_input_grad[0] else None
 
@@ -155,6 +155,53 @@ class _LeafLinearFn(torch.autograd.Function):
                     defer_buf.append((dy2.detach(), x2.to(dy2.dtype).detach()))
                 else:
                     dw = (dy2.t() @ x2.to(dy2.dtype)).to(weight.dtype)
+            elif q_buf is not None and exact_dw:
+                # Warmup step: compute exact dW while warming Q via Householder QR and measuring eta_buf.
+                x2_t = x2.to(dy2.dtype)
+                if defer_buf is not None:
+                    defer_buf.append((dy2.detach(), x2_t.detach()))
+                else:
+                    dw = (dy2.t() @ x2_t).to(weight.dtype)
+
+                if dy2.dtype == torch.float16:
+                    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        x2_f, dy2_f = x2.float(), dy2.float()
+                        c_f = x2_f @ q_buf
+                        dy_norm = torch.linalg.vector_norm(dy2_f, dim=-1)
+                        x_n2 = torch.linalg.vector_norm(x2_f, dim=-1).square()
+                        x_res_sq = (x_n2 - torch.linalg.vector_norm(c_f, dim=-1).square()).clamp_min(0.0)
+                        if eta_buf is not None:
+                            dy_n2 = dy_norm.square()
+                            eta_buf.copy_((dy_n2 * x_res_sq).sum() / (dy_n2 * x_n2).sum().clamp_min(1e-12))
+                        if update_q:
+                            w = (dy_norm / dy_norm.mean().clamp_min(1e-8)).clamp(max=10.0)
+                            wc_f = c_f * w.square().unsqueeze(1)
+                            wc_s = wc_f / wc_f.abs().amax().clamp_min(1e-12)
+                            z = x2_f.t() @ wc_s
+                            if defer_buf is not None:
+                                g_lr_box[1] = z.detach()
+                            else:
+                                qn, valid = _ortho_qr(z)
+                                q_buf.copy_(torch.where(valid, qn, q_buf))
+                else:
+                    q = q_buf.to(dy2.dtype)
+                    c = x2_t @ q
+                    dy_norm = torch.linalg.vector_norm(dy2, dim=-1, dtype=torch.float32)
+                    x_n2 = torch.linalg.vector_norm(x2_t, dim=-1, dtype=torch.float32).square()
+                    x_res_sq = (x_n2 - torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32).square()).clamp_min(0.0)
+                    if eta_buf is not None:
+                        dy_n2 = dy_norm.square()
+                        eta_buf.copy_((dy_n2 * x_res_sq).sum() / (dy_n2 * x_n2).sum().clamp_min(1e-12))
+                    if update_q:
+                        w = (dy_norm / dy_norm.mean().clamp_min(1e-8)).clamp(max=10.0)
+                        wc_f = c.float() * w.square().unsqueeze(1)
+                        wc_s = wc_f / wc_f.abs().amax().clamp_min(1e-12)
+                        z = (x2_t.t() @ wc_s.to(dy2.dtype)).float()
+                        if defer_buf is not None:
+                            g_lr_box[1] = z.detach()
+                        else:
+                            qn, valid = _ortho_qr(z)
+                            q_buf.copy_(torch.where(valid, qn, q_buf))
             elif q_buf is not None:
                 # Streaming rank-r X-subspace deflation + Systematic HT on orthogonal residual.
                 # Strictly unbiased for any Q fixed prior to sampling:
@@ -270,7 +317,7 @@ class _LeafLinearFn(torch.autograd.Function):
         if ctx.bias_dtype is not None and ctx.needs_input_grad[2]:
             db = dy.reshape(-1, weight.shape[0]).sum(0).to(ctx.bias_dtype)
 
-        return dx, dw, db, None, None, None, None, None, None, None
+        return dx, dw, db, None, None, None, None, None, None, None, None
 
 
 class LeafLinear(nn.Module):
@@ -293,6 +340,7 @@ class LeafLinear(nn.Module):
         self.min_tokens = min_tokens
         self.defer = defer
         self._update_q: bool = True
+        self._warmup: bool = False
         self._excluded: bool = False
         self._buf: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._g_lr_box: list = [[], None]  # [list of G_lr tensors, latest full-T Z matrix]
@@ -309,11 +357,16 @@ class LeafLinear(nn.Module):
         if not torch.is_grad_enabled() or not self.weight.requires_grad or self.cut <= 1.0:
             return F.linear(x, self.weight, self.bias)
         x = _autocast_input(x)
+        upd = self._update_q
+        # After warmup, refresh Q once per optimizer step (microbatch 0) so microbatches 1..M-1
+        # reuse fresh Q_t with zero QR overhead.
+        if upd and not self._warmup:
+            self._update_q = False
         buf = self._buf if self.defer else None
         g_box = self._g_lr_box if self.defer else None
-        eta = self.eta_buf if (self.q_buf is not None and self._update_q) else None
+        eta = self.eta_buf if (self.q_buf is not None and upd and self._warmup) else None
         return _LeafLinearFn.apply(
-            x, self.weight, self.bias, self.q_buf, eta, self.cut, self.min_tokens, buf, g_box, self._update_q
+            x, self.weight, self.bias, self.q_buf, eta, self.cut, self.min_tokens, buf, g_box, upd, self._warmup
         )
 
     @torch.no_grad()
@@ -334,11 +387,12 @@ class LeafLinear(nn.Module):
             q = self.q_buf.to(dy_cat.dtype)
             dw = torch.cat([g_sum, dy_cat.t()], dim=1) @ torch.cat([q.t(), x_cat], dim=0)
             _accum_grad(self.weight, dw)
-            if self._update_q and z_sub is not None:
-                qn, valid = _ortho_qr(z_sub)
-                self.q_buf.copy_(torch.where(valid, qn, self.q_buf))
         else:
             _accum_grad(self.weight, dy_cat.t() @ x_cat)
+
+        if self.q_buf is not None and z_sub is not None:
+            qn, valid = _ortho_qr(z_sub)
+            self.q_buf.copy_(torch.where(valid, qn, self.q_buf))
 
     def clear_buf(self) -> None:
         self._buf.clear()
@@ -569,11 +623,15 @@ class Leafprop(torch.optim.Optimizer):
                        LeafLinear (default 64, capped at in_features // 4; set 0 to disable).
                        Keeps E[dW_hat] = dW strictly unbiased while cutting variance 5x-200x.
         q_update_every: Refresh the orthonormal subspace basis every N optimizer steps
-                       after a 5-step warmup (default 8; amortises QR overhead under compile).
-        auto_exclude_isotropic: If True (default), performs a single 1-shot check after the
-                       initial QR warmup (step 4) and permanently reverts isotropic outlier
-                       layers (e.g. raw-embedding entry blocks whose residual energy fraction
-                       eta > max(0.25, 3.5 * median), capped at 10% of layers) to exact dW.
+                       (default 1; refreshes once per step on microbatch 0 so subsequent
+                       microbatches reuse fresh Q_t with zero QR overhead).
+        warmup_steps:  Number of initial exact-dW steps used to warm up Q via Householder QR
+                       and measure per-layer residual energy eta for auto-exclusion (default 5;
+                       set 0 to subsample from step 0).
+        auto_exclude_isotropic: If True (default), performs a single 1-shot check at the end of
+                       warmup and permanently reverts isotropic outlier layers (e.g. raw-embedding
+                       entry blocks whose residual energy fraction eta > max(0.25, 3.5 * median),
+                       capped at 10% of layers) to exact dW.
         defer:         If False (safe default), computes sparse dW during backward() so DDP,
                        FSDP, GradScaler, and external clip_grad_norm_ work seamlessly.
                        If True (single-GPU / per-rank grad-accum speedup), defers dW until
@@ -591,7 +649,8 @@ class Leafprop(torch.optim.Optimizer):
         optimizer: torch.optim.Optimizer,
         cut: float = 16.0,
         deflate_rank: int = 64,
-        q_update_every: int = 8,
+        q_update_every: int = 1,
+        warmup_steps: int = 5,
         auto_exclude_isotropic: bool = True,
         defer: bool = False,
         min_dim: int = 256,
@@ -613,6 +672,7 @@ class Leafprop(torch.optim.Optimizer):
         self.cut = cut
         self.deflate_rank = deflate_rank
         self.q_update_every = max(1, int(q_update_every))
+        self.warmup_steps = max(0, int(warmup_steps)) if (deflate_rank > 0 and cut > 1.0) else 0
         self.auto_exclude_isotropic = bool(auto_exclude_isotropic) and deflate_rank > 0 and cut > 1.0
         self._exclude_checked = False
         self.auto_excluded: list[str] = []
@@ -642,6 +702,7 @@ class Leafprop(torch.optim.Optimizer):
                 child.cut = self.cut
                 if isinstance(child, LeafLinear):
                     child._update_q = True
+                    child._warmup = self.warmup_steps > 0
                     child._excluded = False
                 self._wrapped.append((module, name, full_name, child, child))
                 continue
@@ -655,6 +716,7 @@ class Leafprop(torch.optim.Optimizer):
                     defer=self.defer,
                     deflate_rank=self.deflate_rank,
                 )
+                wrapped._warmup = self.warmup_steps > 0
             elif (
                 isinstance(child, nn.Conv2d)
                 and child.groups == 1
@@ -688,8 +750,9 @@ class Leafprop(torch.optim.Optimizer):
         self.optimizer.zero_grad(set_to_none=set_to_none)
 
     def _maybe_exclude_isotropic(self) -> None:
-        """One-shot check after QR warmup: revert isotropic outlier layers (eta >> median) to exact."""
-        if not self.auto_exclude_isotropic or self._exclude_checked or self._step_count != 4:
+        """One-shot check at end of QR warmup: revert isotropic outlier layers (eta >> median) to exact."""
+        check_step = max(0, self.warmup_steps - 1) if self.warmup_steps > 0 else 4
+        if not self.auto_exclude_isotropic or self._exclude_checked or self._step_count != check_step:
             return
         self._exclude_checked = True
         scored = [
@@ -708,6 +771,7 @@ class Leafprop(torch.optim.Optimizer):
             if eta > thresh:
                 w.cut = 1.0
                 w._update_q = False
+                w._warmup = False
                 w._excluded = True
                 self.auto_excluded.append(full_name)
 
@@ -716,9 +780,11 @@ class Leafprop(torch.optim.Optimizer):
         self._maybe_exclude_isotropic()
         res = self.optimizer.step(closure=closure)
         self._step_count += 1
-        upd = (self._step_count < 5) or ((self._step_count % self.q_update_every) == 0)
+        in_warmup = self._step_count < self.warmup_steps
+        upd = in_warmup or ((self._step_count % self.q_update_every) == 0)
         for _, _, _, _, wrapped in self._wrapped:
             if isinstance(wrapped, LeafLinear) and not wrapped._excluded:
+                wrapped._warmup = in_warmup
                 wrapped._update_q = upd
         return res
 

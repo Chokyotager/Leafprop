@@ -159,16 +159,16 @@ def run_one(
     torch.manual_seed(seed)
     model = copy.deepcopy(init_model).cuda()
     base = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
-    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
-    # Warmup / compile (9 steps with identical accum & schedule so warmup, post-exclusion,
-    # and periodic-QR graphs match the timed run 100% and pre-compile outside the timer)
+    # Warmup / compile (7 steps with identical accum & schedule so warmup, post-exclusion,
+    # and steady-state mb0/mb1+ graphs match the timed run 100% and pre-compile outside the timer)
     init_qs = {m: m.q_buf.clone() for m in model.modules() if hasattr(m, "q_buf") and m.q_buf is not None}
     w_sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
     model.train()
     w_mb = 0
-    for _ in range(9):
+    for _ in range(7):
         opt.zero_grad(set_to_none=True)
         for _ in range(accum):
             w_mb += 1
@@ -186,7 +186,7 @@ def run_one(
     for m, q0 in init_qs.items():
         m.q_buf.copy_(q0)
     base = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
-    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
 
     v0 = eval_loss(model, va_tok, bs, block_size)

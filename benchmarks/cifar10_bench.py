@@ -176,9 +176,9 @@ def run_one(
     opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
-    # Compile & warmup on augmented inputs (9 steps so warmup, post-exclusion, and periodic-QR graphs all pre-compile)
+    # Compile & warmup on augmented inputs (7 steps so warmup and steady-state graphs pre-compile)
     model.train()
-    for _ in range(9):
+    for _ in range(7):
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             loss = F.cross_entropy(run_model(augment_batch(tr_x[:bs])).float(), tr_y[:bs])

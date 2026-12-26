@@ -37,7 +37,7 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 64, 
         mod = nn.Sequential(nn.Linear(D, N, bias=False, device=dev, dtype=torch.bfloat16))
         opt = Leafprop(
             mod, torch.optim.SGD(mod.parameters(), lr=1e-3),
-            cut=cut, deflate_rank=rank, auto_exclude_isotropic=False, defer=True, min_dim=64,
+            cut=cut, deflate_rank=rank, warmup_steps=0, auto_exclude_isotropic=False, defer=True, min_dim=64,
         )
         leaf = opt._wrapped[0][-1]
 
@@ -46,24 +46,25 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 64, 
         def run():
             opt.zero_grad(set_to_none=True)
             upd = (step_idx[0] % opt.q_update_every) == 0
-            leaf._update_q = upd
             q = leaf.q_buf.to(dy.dtype) if leaf.q_buf is not None else None
-            for _ in range(accum):
+            for mb in range(accum):
                 if q is not None:
                     c = x @ q
                     g_lr = dy.t() @ c
                     dy_norm = torch.linalg.vector_norm(dy, dim=-1, dtype=torch.float32)
-                    x_norm = torch.linalg.vector_norm(x, dim=-1, dtype=torch.float32)
+                    x_n2 = torch.linalg.vector_norm(x, dim=-1, dtype=torch.float32).square()
                     c_norm = torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32)
-                    s = dy_norm * (x_norm.square() - c_norm.square()).clamp_min(0.0).sqrt()
+                    s = dy_norm * (x_n2 - c_norm.square()).clamp_min(1e-2 * x_n2).sqrt()
                     idx, sc = optht_sample(s, cut)
                     sr = sc.sqrt().unsqueeze(1)
                     x_p = x[idx] - c[idx] @ q.t()
                     leaf._buf.append(((dy[idx].float() * sr).to(dy.dtype), (x_p.float() * sr).to(dy.dtype)))
                     leaf._g_lr_box[0].append(g_lr)
-                    if upd:
+                    if upd and mb == 0:
                         w = (dy_norm / dy_norm.mean().clamp_min(1e-8)).clamp(max=10.0)
-                        leaf._g_lr_box[1] = (x.t() @ (c.float() * w.square().unsqueeze(1)).to(dy.dtype)).float()
+                        wc_f = c.float() * w.square().unsqueeze(1)
+                        wc_s = wc_f / wc_f.abs().amax().clamp_min(1e-12)
+                        leaf._g_lr_box[1] = (x.t() @ wc_s.to(dy.dtype)).float()
                 else:
                     s = (
                         torch.linalg.vector_norm(dy, dim=-1, dtype=torch.float32)

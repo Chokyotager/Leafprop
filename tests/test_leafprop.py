@@ -27,7 +27,7 @@ class TestLeafprop(unittest.TestCase):
         db_ref = mod[0].bias.grad.clone()
 
         for defer in (False, True):
-            opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, defer=defer, min_dim=32, min_tokens=32)
+            opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, warmup_steps=0, defer=defer, min_dim=32, min_tokens=32)
             opt.zero_grad()
             x_t = x.clone().requires_grad_(True)
             mod(x_t).backward(dy)
@@ -136,7 +136,7 @@ class TestLeafprop(unittest.TestCase):
     def test_strided_counterexample_stays_unbiased(self):
         # Adversarial counterexample: energy lives strictly on channel 1 (missed by ::16 stride)
         mod = nn.Sequential(nn.Linear(256, 256, bias=False)).to(DEVICE)
-        opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, min_dim=64, min_tokens=16)
+        opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, warmup_steps=0, min_dim=64, min_tokens=16)
 
         # Case A: all 64 tokens have X_t = dY_t = e_1 -> true dW[1,1] == 64
         x = torch.zeros(64, 256, device=DEVICE)
@@ -177,7 +177,7 @@ class TestLeafprop(unittest.TestCase):
         for defer in (False, True):
             opt = Leafprop(
                 mod, torch.optim.SGD(mod.parameters(), lr=1e-2),
-                cut=8.0, deflate_rank=16, defer=defer, min_dim=64, min_tokens=32,
+                cut=8.0, deflate_rank=16, warmup_steps=0, defer=defer, min_dim=64, min_tokens=32,
             )
             self.assertEqual(list(mod.state_dict().keys()), orig_keys)
             # Warmup 3 steps so Q snaps onto the rank-8 subspace
@@ -203,7 +203,7 @@ class TestLeafprop(unittest.TestCase):
             opt.unwrap()
 
         if DEVICE == "cuda":
-            opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, deflate_rank=16, defer=False, min_dim=64)
+            opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, deflate_rank=16, warmup_steps=0, defer=False, min_dim=64)
             cm = torch.compile(mod, fullgraph=True)
             for _ in range(3):
                 opt.zero_grad(set_to_none=True)
@@ -215,7 +215,7 @@ class TestLeafprop(unittest.TestCase):
 
     def test_all_zero_grad_stays_finite_zero(self):
         mod = nn.Sequential(nn.Linear(128, 128)).to(DEVICE)
-        opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, min_dim=64, min_tokens=32)
+        opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, warmup_steps=0, min_dim=64, min_tokens=32)
         opt.zero_grad()
         mod(torch.randn(256, 128, device=DEVICE)).backward(torch.zeros(256, 128, device=DEVICE))
         self.assertIsNotNone(mod[0].weight.grad)
@@ -225,7 +225,7 @@ class TestLeafprop(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA FP16/GradScaler test")
     def test_fp16_outliers_and_grad_scaler(self):
         lin = nn.Sequential(nn.Linear(256, 256, device="cuda"))
-        opt = Leafprop(lin, torch.optim.AdamW(lin.parameters(), lr=1e-3), cut=12.0, defer=False, min_dim=64, min_tokens=32)
+        opt = Leafprop(lin, torch.optim.AdamW(lin.parameters(), lr=1e-3), cut=12.0, warmup_steps=0, defer=False, min_dim=64, min_tokens=32)
 
         # Extreme outlier + padding zeros: p_t << 1.5e-5 must never overflow FP16
         x = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 1e-3
