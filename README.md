@@ -72,7 +72,7 @@ For a `Linear` layer with orthonormal basis $`Q \in \mathbb{R}^{D \times r}`$ fi
 | Benchmark | Exact `AdamW` | Leafprop | Quality Delta | E2E Speedup |
 | :--- | :---: | :---: | :---: | :---: |
 | NanoGPT 124M (C4, 3-seed, `r=64, cut=24`, 200 steps) | `6.2571` (`135.5 s`) | **`6.2563`** (`128.2 s`) | **`-0.0008`** nats | **`1.06×`** |
-| CIFAR-10 Mixer 34M (`r=64, cut=24`, 8 epochs) | `76.89%` (`124.4 s`) | `75.87%` (`112.2 s`) | `-1.02%` acc | **`1.11×`** |
+| CIFAR-10 Mixer 34M (3-seed, `r=64, cut=24`, 8 epochs) | `77.33%` (`124.2 s`) | `76.36%` (`112.2 s`) | `-0.97%` acc | **`1.11×`** |
 | Qwen3-0.6B Finetuning (C4, `r=0, cut=12`, 1,500 steps) | `3.0245` (PPL `20.58`) | `3.0437` (PPL `20.98`) | **`+0.0192`** nats | — |
 
 *Zero manual exclusions: NanoGPT wrapped all 49 Linear layers (including `lm_head`) and auto-excluded only the raw-embedding entry block `h.0.*` (4/49); CIFAR-10 Mixer excluded 0/32.*
@@ -93,7 +93,7 @@ For a `Linear` layer with orthonormal basis $`Q \in \mathbb{R}^{D \times r}`$ fi
 python -m unittest -v tests/test_leafprop.py
 python benchmarks/bench_dw.py
 python benchmarks/nanogpt_bench.py --steps 200 --eval-every 40 --accum 8 --cut 24 --deflate-rank 64 --seeds 42 43 44
-python benchmarks/cifar10_bench.py --arch mixer --epochs 8 --bs 256 --cut 24 --deflate-rank 64
+python benchmarks/cifar10_bench.py --arch mixer --epochs 8 --bs 256 --cut 24 --deflate-rank 64 --seeds 42 43 44
 python benchmarks/plot_benchmarks.py
 ```
 

@@ -177,6 +177,7 @@ def run_one(
     run_model = torch.compile(model) if use_compile else model
 
     # Compile & warmup on augmented inputs (7 steps so warmup and steady-state graphs pre-compile)
+    init_qs = {m: m.q_buf.clone() for m in model.modules() if hasattr(m, "q_buf") and m.q_buf is not None}
     model.train()
     for _ in range(7):
         opt.zero_grad(set_to_none=True)
@@ -185,9 +186,11 @@ def run_one(
         loss.backward()
         opt.step()
 
-    # Reset cleanly while reusing compiled graph
+    # Reset cleanly (weights + cold Q) while reusing compiled graphs
     torch.manual_seed(seed)
     model.load_state_dict(init_model.state_dict())
+    for m, q0 in init_qs.items():
+        m.q_buf.copy_(q0)
     base = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05, fused=True)
     opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total_steps, pct_start=0.1)
@@ -244,7 +247,7 @@ def main():
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--out", type=str, default="runs/cifar10_trace.json")
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", type=int, nargs="+", default=[42])
     args = p.parse_args()
 
     use_compile = not args.no_compile
@@ -256,22 +259,55 @@ def main():
     tr_y = tr_y.cuda()
     te_y = te_y.cuda()
 
-    torch.manual_seed(args.seed)
-    init_model = CifarMixer() if args.arch == "mixer" else CifarViT()
-    n_params = sum(p.numel() for p in init_model.parameters()) / 1e6
-    tag = "torch.compile" if use_compile else "eager"
-    print(f"\n=== CIFAR-10 ({args.arch.upper()}, {n_params:.1f}M params, AMP BF16, bs={args.bs}, {tag}) ===")
+    def _avg_runs(runs: list[dict]) -> dict:
+        n = len(runs)
+        n_pts = len(runs[0]["trace"])
+        avg_trace = []
+        for i in range(n_pts):
+            accs = [r["trace"][i]["test_acc"] for r in runs]
+            losses = [r["trace"][i]["test_loss"] for r in runs]
+            pt = {
+                "step": runs[0]["trace"][i]["step"],
+                "time_s": round(sum(r["trace"][i]["time_s"] for r in runs) / n, 3),
+                "test_acc": round(sum(accs) / n, 2),
+                "test_loss": round(sum(losses) / n, 4),
+            }
+            if n > 1:
+                pt["test_acc_min"] = round(min(accs), 2)
+                pt["test_acc_max"] = round(max(accs), 2)
+                pt["test_loss_min"] = round(min(losses), 4)
+                pt["test_loss_max"] = round(max(losses), 4)
+            avg_trace.append(pt)
+        return {
+            "label": runs[0]["label"],
+            "cut": runs[0]["cut"],
+            "time_s": sum(r["time_s"] for r in runs) / n,
+            "ms_per_step": sum(r["ms_per_step"] for r in runs) / n,
+            "trace": avg_trace,
+        }
 
-    res_ex = run_one(
-        "Exact AdamW", init_model, tr_x, tr_y, te_x, te_y,
-        cut=1.0, deflate_rank=0, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
-    )
-    res_lp = run_one(
-        f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_x, tr_y, te_x, te_y,
-        cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
-    )
+    ex_runs, lp_runs = [], []
+    n_params = 0.0
+    tag = "torch.compile" if use_compile else "eager"
+    for seed in args.seeds:
+        torch.manual_seed(seed)
+        init_model = CifarMixer() if args.arch == "mixer" else CifarViT()
+        n_params = sum(p.numel() for p in init_model.parameters()) / 1e6
+        if seed == args.seeds[0]:
+            print(f"\n=== CIFAR-10 ({args.arch.upper()}, {n_params:.1f}M params, AMP BF16, bs={args.bs}, {tag}, seeds={args.seeds}) ===")
+        ex_runs.append(run_one(
+            "Exact AdamW", init_model, tr_x, tr_y, te_x, te_y,
+            cut=1.0, deflate_rank=0, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=seed,
+        ))
+        lp_runs.append(run_one(
+            f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_x, tr_y, te_x, te_y,
+            cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=seed,
+        ))
+
+    res_ex = _avg_runs(ex_runs)
+    res_lp = _avg_runs(lp_runs)
     speedup = res_ex["time_s"] / res_lp["time_s"]
-    print(f"  --> E2E wall-clock speedup: {speedup:.2f}x  (test_acc delta: {res_lp['trace'][-1]['test_acc'] - res_ex['trace'][-1]['test_acc']:+.2f}%)")
+    print(f"  --> E2E wall-clock speedup ({len(args.seeds)}-seed): {speedup:.2f}x  (test_acc delta: {res_lp['trace'][-1]['test_acc'] - res_ex['trace'][-1]['test_acc']:+.2f}%)")
 
     root = Path(__file__).resolve().parent.parent
     out_path = root / args.out
@@ -284,6 +320,7 @@ def main():
             "bs": args.bs,
             "epochs": args.epochs,
             "compile": use_compile,
+            "seeds": len(args.seeds),
             "speedup": round(speedup, 3),
         },
         "exact": res_ex,

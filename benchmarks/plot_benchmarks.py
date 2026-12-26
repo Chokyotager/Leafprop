@@ -256,7 +256,14 @@ def main():
     cf_lp = cf["leafprop"]["trace"][1:]
     cf_sp = cf["meta"]["speedup"]
     cf_lbl = cf["leafprop"]["label"]
-    cf_prefix = f"CIFAR-10 {cf['meta']['arch'].title()} ({cf['meta']['params_m']:.0f}M)"
+    cf_seeds = cf["meta"].get("seeds", 1)
+    cf_has_band = "test_acc_min" in cf_ex[0] and "test_acc_max" in cf_ex[0]
+    cf_tag = (
+        f"{cf['meta']['params_m']:.0f}M, {cf_seeds}-seed min–max"
+        if (cf_seeds > 1 and cf_has_band)
+        else (f"{cf['meta']['params_m']:.0f}M, {cf_seeds}-seed" if cf_seeds > 1 else f"{cf['meta']['params_m']:.0f}M")
+    )
+    cf_prefix = f"CIFAR-10 {cf['meta']['arch'].title()} ({cf_tag})"
 
     parts.append(_line_panel(
         16, 308, 466, 236,
@@ -265,6 +272,8 @@ def main():
         [(p["step"], p["test_acc"]) for p in cf_ex],
         [(p["step"], p["test_acc"]) for p in cf_lp],
         cf_lbl, legend_loc="br",
+        ex_band=[(p["step"], p["test_acc_min"], p["test_acc_max"]) for p in cf_ex] if cf_has_band else None,
+        lp_band=[(p["step"], p["test_acc_min"], p["test_acc_max"]) for p in cf_lp] if cf_has_band else None,
     ))
     parts.append(_line_panel(
         498, 308, 466, 236,
@@ -273,6 +282,8 @@ def main():
         [(p["time_s"], p["test_acc"]) for p in cf_ex],
         [(p["time_s"], p["test_acc"]) for p in cf_lp],
         cf_lbl, badge=f"{cf_sp:.2f}x faster E2E", legend_loc="br",
+        ex_band=[(p["time_s"], p["test_acc_min"], p["test_acc_max"]) for p in cf_ex] if cf_has_band else None,
+        lp_band=[(p["time_s"], p["test_acc_min"], p["test_acc_max"]) for p in cf_lp] if cf_has_band else None,
     ))
 
     # Row 3: Pure-PyTorch dW speedup bar chart
