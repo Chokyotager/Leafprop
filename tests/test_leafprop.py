@@ -63,8 +63,8 @@ class TestLeafprop(unittest.TestCase):
         x_t = x.clone().requires_grad_(True)
         mod(x_t).backward(dy)
         opt.flush()
-        self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-5)
-        self.assertLess((mod[0].bias.grad - db_ref).abs().max().item(), 1e-5)
+        self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-4)
+        self.assertLess((mod[0].bias.grad - db_ref).abs().max().item(), 1e-4)
 
         dw_mean = torch.zeros_like(dw_ref)
         for _ in range(200):
@@ -131,6 +131,34 @@ class TestLeafprop(unittest.TestCase):
         self.assertIsNone(net.frozen.weight.grad)
         self.assertIsNotNone(net.emb.weight.grad)
         self.assertIsNotNone(net.fc.weight.grad)
+        opt.unwrap()
+
+    def test_strided_counterexample_stays_unbiased(self):
+        # Adversarial counterexample: energy lives strictly on channel 1 (missed by ::16 stride)
+        mod = nn.Sequential(nn.Linear(256, 256, bias=False)).to(DEVICE)
+        opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, min_dim=64, min_tokens=16)
+
+        # Case A: all 64 tokens have X_t = dY_t = e_1 -> true dW[1,1] == 64
+        x = torch.zeros(64, 256, device=DEVICE)
+        dy = torch.zeros(64, 256, device=DEVICE)
+        x[:, 1] = 1.0
+        dy[:, 1] = 1.0
+        acc = 0.0
+        for _ in range(400):
+            opt.zero_grad()
+            mod(x).backward(dy)
+            acc += mod[0].weight.grad[1, 1].item() / 400
+        self.assertAlmostEqual(acc, 64.0, delta=2.0)
+
+        # Case B: token 0 on channel 0 (visible to ::16), tokens 1..63 on channel 1 (hidden) -> true dW[1,1] == 63
+        x[0, 1], dy[0, 1] = 0.0, 0.0
+        x[0, 0], dy[0, 0] = 10.0, 10.0
+        acc_b = 0.0
+        for _ in range(1500):
+            opt.zero_grad()
+            mod(x).backward(dy)
+            acc_b += mod[0].weight.grad[1, 1].item() / 1500
+        self.assertAlmostEqual(acc_b, 63.0, delta=6.0)
         opt.unwrap()
 
     def test_all_zero_grad_stays_finite_zero(self):

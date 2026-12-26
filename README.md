@@ -67,13 +67,17 @@ $$
 
 ### 2. Continuous Optimal Horvitz–Thompson `dW`
 
-Writing any dense linear or convolutional weight gradient as $dW = \sum_{t=1}^{T} dY_t \phi(X)_t^\top$, Leafprop scores each token or spatial site by $s_t = \lVert dY_t \rVert_2 \lVert \phi(X)_t \rVert_2$ (using 1/16 strided channels for $D \ge 256$), solves $p_t = \min(1, \alpha s_t)$ with $\sum_t p_t = T / c$ in 3 GPU-only fixed-point iterations (zero sorting), and forms:
+Writing any dense linear or convolutional weight gradient as $dW = \sum_{t=1}^{T} dY_t \phi(X)_t^\top$, Leafprop scores each token or spatial site by $s_t = \lVert dY_t \rVert_2 \lVert \phi(X)_t \rVert_2$ (using 1/16 strided channels for $D \ge 256$), reserves a small uniform probability floor $p_{\min} = \epsilon / c$ ($\epsilon = 0.05$) to guarantee strictly positive support across all tokens even under strided scoring, and allocates the remaining $(1 - \epsilon) T / c$ budget via $p_t = p_{\min} + \min(1 - p_{\min}, \alpha s_t)$ in 4 GPU-only fixed-point iterations (falling back to uniform $p_t = 1/c$ if all strided scores vanish):
 
 $$
-\widehat{dW} = \sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, \phi(X)_t^\top, \qquad z_t \sim \mathrm{Bernoulli}(p_t)
+\widehat{dW} = \sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, \phi(X)_t^\top, \qquad \mathbb{P}(z_t = 1) = p_t
 $$
 
 Under FP16/BF16, the inverse-probability weight is split symmetrically as $1/\sqrt{p_t}$ across both `dY_sel` and `X_sel` in FP32 before casting back, preventing `inv_p` overflow and `inf * 0` NaNs.
+
+**Theoretical qualifications:**
+- Systematic (`cumsum` + `searchsorted`) sampling preserves exact marginal inclusion probabilities $\mathbb{P}(z_t = 1) = p_t$ (so $\mathbb{E}[\widehat{dW}] = dW$ holds unconditionally in exact arithmetic), while introducing pairwise correlations between selections; independent-Bernoulli minimum-variance optimality therefore does not automatically carry over.
+- Unbiased gradients ($\mathbb{E}[\widehat{dW}] = dW$) do not imply unbiased parameter updates under nonlinear adaptive optimisers such as `AdamW`, whose second-moment denominator $\sqrt{v_t}$ depends on $\mathbb{E}[\widehat{dW}^2]$.
 
 ---
 

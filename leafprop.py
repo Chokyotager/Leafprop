@@ -38,24 +38,38 @@ from torch.func import functional_call
 # Core Continuous Optimal Horvitz-Thompson sampler (zero sorting, unbiased)
 # ---------------------------------------------------------------------------
 
-def optht_sample(scores: torch.Tensor, cut: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-sync systematic (cumsum) Horvitz-Thompson sampler: p_t = min(1, alpha * scores_t).
+def optht_sample(
+    scores: torch.Tensor, cut: float, floor_frac: float = 0.05
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-sync systematic (cumsum) Horvitz-Thompson sampler with uniform probability floor.
 
-    Draws one uniform offset u ~ U[0, 1) and selects indices via searchsorted on cumsum(p).
-    Strictly unbiased (P(t selected) = p_t), exact count (no 4-sigma topk padding), and
-    negatively correlates nearby tokens for balanced per-example coverage.
+    Reserves floor_frac of the budget uniformly (p_min = floor_frac * target_k / n) and
+    allocates the remaining (1 - floor_frac) * target_k via p_t = p_min + min(1 - p_min, alpha * s_t),
+    falling back to uniform p_t = target_k / n if all scores are zero. This guarantees strictly
+    positive support p_t >= p_min > 0 (restoring unconditional unbiasedness even under strided
+    scoring) and bounds 1/p_t <= cut / floor_frac.
+
+    Note: systematic cumsum+searchsorted sampling preserves exact marginal probabilities
+    P(t selected) = p_t (unbiasedness), while introducing pairwise correlations between
+    selections (so independent-Bernoulli variance optimality does not automatically carry over).
     """
     n = scores.numel()
-    target_k = max(1.0, n / cut)
+    target_k = max(1.0, min(float(n), n / cut))
+    p_min = floor_frac * (target_k / n)
+    cap_rem = 1.0 - p_min
+    k_rem = target_k - n * p_min
+
     s_max = scores.amax()
     s_norm = torch.where(s_max > 0, scores / s_max.clamp_min(1e-30), torch.zeros_like(scores))
     s_sum = s_norm.sum()
-    alpha = torch.where(s_sum > 0, target_k / s_sum.clamp_min(1e-12), torch.zeros_like(s_sum))
+    alpha = torch.where(s_sum > 0, k_rem / s_sum.clamp_min(1e-12), torch.zeros_like(s_sum))
     for _ in range(4):
-        p = (alpha * s_norm).clamp_max(1.0)
-        p_sum = p.sum()
-        alpha = torch.where(p_sum > 0, alpha * (target_k / p_sum.clamp_min(1e-12)), alpha)
-    p = (alpha * s_norm).clamp_max(1.0)
+        ex = (alpha * s_norm).clamp_max(cap_rem)
+        ex_sum = ex.sum()
+        alpha = torch.where(ex_sum > 0, alpha * (k_rem / ex_sum.clamp_min(1e-12)), alpha)
+    p_ht = p_min + (alpha * s_norm).clamp_max(cap_rem)
+    p_unif = torch.full_like(scores, target_k / n)
+    p = torch.where(s_sum > 0, p_ht, p_unif)
 
     cs = p.cumsum(dim=0)
     k_grid = min(n, int(math.ceil(target_k)) + 1)
