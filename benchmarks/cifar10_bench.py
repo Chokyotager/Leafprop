@@ -176,9 +176,9 @@ def run_one(
     opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
-    # Compile & warmup on augmented inputs (excluded from wall-clock timer)
+    # Compile & warmup on augmented inputs (9 steps so warmup, post-exclusion, and periodic-QR graphs all pre-compile)
     model.train()
-    for _ in range(3):
+    for _ in range(9):
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             loss = F.cross_entropy(run_model(augment_batch(tr_x[:bs])).float(), tr_y[:bs])
@@ -224,9 +224,10 @@ def run_one(
 
     ms_per_step = (train_time / steps_done) * 1000.0
     fin = trace[-1]
+    ex_info = f" | auto_excluded={opt.auto_excluded}" if getattr(opt, "auto_excluded", None) else ""
     print(
         f"  {label:24s} | steps={steps_done:4d} | time={train_time:5.2f}s ({ms_per_step:5.2f} ms/step) "
-        f"| test_acc={fin['test_acc']:5.2f}% | test_loss={fin['test_loss']:.4f}"
+        f"| test_acc={fin['test_acc']:5.2f}% | test_loss={fin['test_loss']:.4f}{ex_info}"
     )
     del model, run_model, opt, base
     torch.cuda.empty_cache()
@@ -237,8 +238,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--arch", choices=["mixer", "vit"], default="mixer")
     p.add_argument("--epochs", type=int, default=8)
-    p.add_argument("--cut", type=float, default=16.0)
-    p.add_argument("--deflate-rank", type=int, default=16)
+    p.add_argument("--cut", type=float, default=24.0)
+    p.add_argument("--deflate-rank", type=int, default=64)
     p.add_argument("--bs", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--no-compile", action="store_true")

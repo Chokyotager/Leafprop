@@ -162,19 +162,29 @@ def run_one(
     opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
-    # Warmup / compile (excluded from wall-clock timer)
+    # Warmup / compile (9 steps with identical accum & schedule so warmup, post-exclusion,
+    # and periodic-QR graphs match the timed run 100% and pre-compile outside the timer)
+    init_qs = {m: m.q_buf.clone() for m in model.modules() if hasattr(m, "q_buf") and m.q_buf is not None}
+    w_sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
     model.train()
-    for i in range(3):
+    w_mb = 0
+    for _ in range(9):
         opt.zero_grad(set_to_none=True)
-        x, y = get_batch(tr_tok, i, bs, block_size)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1))
-        loss.backward()
+        for _ in range(accum):
+            w_mb += 1
+            x, y = get_batch(tr_tok, w_mb, bs, block_size)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1)) / float(accum)
+            loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        w_sched.step()
 
-    # Reset cleanly while reusing compiled graph
+    # Reset cleanly (weights + cold Q) while reusing all compiled graphs
     torch.manual_seed(seed)
     model.load_state_dict(init_model.state_dict())
+    for m, q0 in init_qs.items():
+        m.q_buf.copy_(q0)
     base = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
     opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
@@ -207,9 +217,10 @@ def run_one(
 
     ms_per_step = (train_time / steps) * 1000.0
     final_vl = trace[-1]["val_loss"]
+    ex_info = f" | auto_excluded={opt.auto_excluded}" if getattr(opt, "auto_excluded", None) else ""
     print(
         f"  {label:24s} | steps={steps:4d} | time={train_time:5.2f}s ({ms_per_step:5.2f} ms/step) "
-        f"| val_loss={final_vl:.4f} (ppl={math.exp(min(final_vl, 20)):.2f})"
+        f"| val_loss={final_vl:.4f} (ppl={math.exp(min(final_vl, 20)):.2f}){ex_info}"
     )
     del model, run_model, opt, base
     torch.cuda.empty_cache()
@@ -220,8 +231,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--steps", type=int, default=200)
     p.add_argument("--eval-every", type=int, default=20)
-    p.add_argument("--cut", type=float, default=16.0)
-    p.add_argument("--deflate-rank", type=int, default=16)
+    p.add_argument("--cut", type=float, default=24.0)
+    p.add_argument("--deflate-rank", type=int, default=64)
     p.add_argument("--bs", type=int, default=8)
     p.add_argument("--accum", type=int, default=8)
     p.add_argument("--block-size", type=int, default=512)

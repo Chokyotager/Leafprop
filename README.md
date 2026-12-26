@@ -3,8 +3,8 @@
 **Leafprop** is a single-file, pure-PyTorch optimiser wrapper for **unbiased subsampled weight backpropagation** on standard dense hardware. It wraps any `nn.Module` and any `torch.optim.Optimizer` (`AdamW`, `SGD`, `Muon`, etc.) without editing model code, pruning weights, or introducing permanent training bias.
 
 - **Exact forward pass & exact activation gradients (`dX`):** Only weight gradients (`dW`) — leaves of the autograd graph — are subsampled.
-- **Strictly unbiased** ($`\mathbb{E}[\widehat{dW}] = dW`$): Every weight remains 100% dense and receives a dense, unbiased gradient via streaming rank $`r`$ subspace deflation paired with Continuous Optimal Horvitz–Thompson importance sampling on the orthogonal residual.
-- **Zero-sync & `torch.compile`-friendly:** Systematic (`cumsum` + `searchsorted`) GPU sampling and pure-matmul Newton–Schulz orthonormalisation run `fullgraph=True` under PyTorch Inductor with zero GPU → CPU synchronisation.
+- **Strictly unbiased** ($`\mathbb{E}[\widehat{dW}] = dW`$): Every weight remains 100% dense and receives a dense, unbiased gradient via streaming full-sequence rank $`r`$ subspace deflation paired with Continuous Optimal Horvitz–Thompson importance sampling on the orthogonal residual.
+- **Zero-sync & `torch.compile`-friendly:** Systematic (`cumsum` + `searchsorted`) GPU sampling and Householder QR orthonormalisation run `fullgraph=True` under PyTorch Inductor with zero GPU → CPU synchronisation, plus 1-shot automatic exclusion of isotropic outlier layers (`auto_exclude_isotropic=True`).
 - **Single file, zero dependencies:** Copy [leafprop.py](leafprop.py) directly into any project (`torch` only).
 
 ![Leafprop Benchmarks](docs/leafprop_benchmarks.svg)
@@ -21,12 +21,13 @@ base_opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
 opt = Leafprop(
     model,
     base_opt,
-    cut=12.0,              # target token/site subsampling factor
-    deflate_rank=16,       # streaming X-subspace deflation rank (0 to disable)
-    q_update_every=8,      # refresh orthonormal basis every N optimiser steps
-    defer=False,           # safe default: works with DDP, FSDP, GradScaler, torch.compile
-    min_dim=256,           # skip tiny layers
-    exclude=("lm_head",),  # recommended for weight-tied large-vocab LM heads
+    cut=16.0,                     # target token/site subsampling factor (16-24 with deflation)
+    deflate_rank=64,              # streaming full-T X-subspace deflation rank (0 to disable)
+    q_update_every=8,             # refresh orthonormal basis every N optimiser steps
+    auto_exclude_isotropic=True,  # 1-shot auto-exclusion of isotropic outlier layers (e.g. raw-embedding entry block)
+    defer=False,                  # safe default: works with DDP, FSDP, GradScaler, torch.compile
+    min_dim=256,                  # skip tiny layers
+    exclude=("lm_head",),         # recommended for weight-tied large-vocab LM heads
 )
 sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
 
@@ -47,7 +48,7 @@ When using single-GPU or per-rank gradient accumulation across $`M`$ microbatche
 
 | Layer | Handling |
 | :--- | :--- |
-| `nn.Linear` | Auto-wrapped (`LeafLinear`): streaming rank $`r`$ `X`-subspace deflation (`deflate_rank=16`) + token-axis OptHT `dW`, exact `dX` and bias, identical `state_dict` keys (`q_buf` is non-persistent). |
+| `nn.Linear` | Auto-wrapped (`LeafLinear`): streaming full-sequence rank $`r`$ `X`-subspace deflation (`deflate_rank=64`, capped at `in_features // 4`) + token-axis OptHT `dW`, exact `dX` and bias, identical `state_dict` keys (`q_buf` and `eta_buf` are non-persistent). |
 | `nn.Conv2d` (`groups=1`) | Auto-wrapped (`LeafConv2d`): exact patch L2 norm via 1-channel `conv2d` box-sum + sparse patch gather (no full `im2col`). |
 | Any slice-independent `nn.Module` | Opt-in via `generic_types=(nn.Conv1d, ...)` (`LeafModule`): detached-parameter `functional_call` gives bit-exact `dX` and unbiased `dW` along axis `0`. Rejects `BatchNorm` and `Dropout` submodules automatically. |
 
@@ -67,21 +68,35 @@ For any zero-mean perturbation $`\eta`$ with $`\mathbb{E}[\eta] = 0`$ and $`\mat
 - **Internal activation gradients `dX`** ($`H_Y = 0`$, $`J_Y = \prod_\ell J_\ell`$): Unbiased, but variance compounds multiplicatively through earlier layers.
 - **Leaf weight gradients `dW`** ($`H_Y = 0`$, $`J_Y = I`$): Leaves never enter downstream nonlinearities or earlier layers, giving **strictly zero bias and zero depth compounding**.
 
-### 2. Streaming Subspace Deflation (`deflate_rank=16`)
+### 2. Streaming Full-Sequence Subspace Deflation (`deflate_rank=64`) & Auto-Exclusion
 
-Most `dW` variance comes from a handful of high-energy activation directions in $`X`$. For each `LeafLinear` layer, Leafprop maintains an orthonormal basis $`Q \in \mathbb{R}^{D \times r}`$ ($`Q^\top Q = I_r`$, default $`r = 16`$) fixed *prior* to sampling and splits $`X`$ into its exact rank $`r`$ projection $`C = X Q`$ plus the orthogonal residual $`X_\perp = X - C Q^\top`$:
+Most `dW` variance comes from a handful of high-energy activation directions in $`X`$. For each `LeafLinear` layer, Leafprop maintains an FP32 orthonormal basis $`Q \in \mathbb{R}^{D \times r}`$ ($`Q^\top Q = I_r`$, default $`r = 64`$, capped at `in_features // 4`) fixed *prior* to sampling and splits $`X`$ into its exact rank $`r`$ projection $`C = X Q`$ plus the orthogonal residual $`X_\perp = X - C Q^\top`$:
 
 ```math
 \widehat{dW} = \underbrace{(dY^\top C)\, Q^\top}_{\text{exact across all } T \text{ tokens}} + \underbrace{\sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, X_{\perp, t}^\top}_{\text{unbiased OptHT on residual}}, \qquad \mathbb{E}[\widehat{dW}] = dY^\top X
 ```
 
-Because $`Q`$ is fixed before drawing $`z_t`$, the estimator remains **strictly unbiased** for any $`Q`$, while $`X_\perp`$ is materialised only on the selected rows $`t : z_t = 1`$. Every `q_update_every` steps (default `8`), $`Q`$ is refreshed on a 128-token slice weighted by $`\lVert dY_t \rVert_2`$ (targeting the variance-minimising covariance $`\sum_t \lVert dY_t \rVert_2^2 X_t X_t^\top`$) via damped coupled Newton–Schulz orthonormalisation (pure matmuls, `torch.compile(fullgraph=True)` compatible). Set `deflate_rank=0` to recover pure OptHT (`r=0`) with maximum raw `dW` throughput on smaller widths.
+Because $`Q`$ is fixed before drawing $`z_t`$, the estimator remains **strictly unbiased** for any $`Q`$, while $`X_\perp`$ is materialised only on the selected rows $`t : z_t = 1`$. After a 5-step QR warmup and every `q_update_every` steps thereafter (default `8`), $`Q`$ is refreshed via one exact full-sequence step of subspace iteration weighted by $`\lVert dY_t \rVert_2^2`$ reusing $`C = X Q`$:
+
+```math
+Z = X^\top \bigl(\mathrm{diag}(w_t^2)\, C\bigr), \qquad Q \leftarrow \mathrm{qr}(Z)
+```
+
+using exact Householder QR (`torch.linalg.qr`, `torch.compile(fullgraph=True)` compatible and accurate to $`< 10^{-6}`$ even at condition numbers of $`10^8`$).
+
+**Automatic exclusion of isotropic outliers (`auto_exclude_isotropic=True`):** Because Leafprop already computes exact $`\lVert dY_t \rVert_2`$, $`\lVert X_t \rVert_2`$, and $`\lVert C_t \rVert_2`$, every layer tracks its residual variance fraction for free:
+
+```math
+\eta_\ell = \frac{\sum_t \lVert dY_t \rVert_2^2 \max\bigl(0,\, \lVert X_t \rVert_2^2 - \lVert C_t \rVert_2^2\bigr)}{\sum_t \lVert dY_t \rVert_2^2 \lVert X_t \rVert_2^2} \in [0, 1]
+```
+
+After the 5-step QR warmup, Leafprop performs a single 1-shot check and permanently reverts any layer whose $`\eta_\ell > \max(0.25,\, 3.5 \cdot \mathrm{median}_\ell(\eta_\ell))`$ (capped at 10% of wrapped layers) to exact `F.linear`. On NanoGPT 124M, this automatically isolates and reverts the raw-embedding entry block (`h.0.*`, 4/48 layers) while leaving 92% of layers accelerated at `24×`; on uniformly low-rank models (such as CIFAR-10 Mixer), 0 layers are excluded. Set `deflate_rank=0` to recover pure OptHT (`r=0`) with maximum raw `dW` throughput on smaller widths.
 
 ### 3. Continuous Optimal Horvitz–Thompson Residual Sampling
 
-To sample the residual $`dY^\top X_\perp`$, Leafprop computes exact full-channel coalesced norms $`\lVert dY_t \rVert_2`$ and exact Pythagorean residual norms $`\lVert X_{\perp, t} \rVert_2 = \sqrt{\max(0, \lVert X_t \rVert_2^2 - \lVert C_t \rVert_2^2)}`$ (faster than strided slicing on GPU memory and inspecting every channel with zero blind spots), scores each token by $`s_t = \lVert dY_t \rVert_2 \lVert X_{\perp, t} \rVert_2`$, reserves a uniform probability floor $`p_{\min} = \epsilon / c`$ ($`\epsilon = 0.05`$) to bound $`1/p_t \le c / \epsilon`$ and guarantee strictly positive support across all tokens, and allocates the remaining $`(1 - \epsilon) T / c`$ budget via $`p_t = p_{\min} + \min(1 - p_{\min}, \alpha s_t)`$ in 4 GPU-only fixed-point iterations (falling back to uniform $`p_t = 1/c`$ if all scores vanish).
+To sample the residual $`dY^\top X_\perp`$, Leafprop computes exact full-channel coalesced norms $`\lVert dY_t \rVert_2`$ and Pythagorean residual norms $`\lVert X_{\perp, t} \rVert_2 = \sqrt{\max(0,\, \lVert X_t \rVert_2^2 - \lVert C_t \rVert_2^2)}`$ (clamping the importance-score floor at $`10^{-2} \lVert X_t \rVert_2^2`$ under BF16 to avoid 7-bit mantissa cancellation spikes when deflation captures $`> 99\%`$ of activation energy, without affecting unbiasedness), scores each token by $`s_t = \lVert dY_t \rVert_2 \lVert X_{\perp, t} \rVert_2`$, reserves a uniform probability floor $`p_{\min} = \epsilon / c`$ ($`\epsilon = 0.05`$) to bound $`1/p_t \le c / \epsilon`$ and guarantee strictly positive support across all tokens, and allocates the remaining $`(1 - \epsilon) T / c`$ budget via $`p_t = p_{\min} + \min(1 - p_{\min}, \alpha s_t)`$ in 4 GPU-only fixed-point iterations (falling back to uniform $`p_t = 1/c`$ if all scores vanish).
 
-Under FP16/BF16, the inverse-probability weight is split symmetrically as $`1/\sqrt{p_t}`$ across both `dY_sel` and `X_sel` in FP32 before casting back, preventing `inv_p` overflow and `inf * 0` NaNs.
+Under BF16, the inverse-probability weight is split symmetrically as $`1/\sqrt{p_t}`$ across both `dY_sel` and `X_sel` in FP32 before casting back; under FP16 (max `65,504`), rank $`r`$ projections and weighted accumulations stay in FP32 to prevent overflow and `inf * 0` NaNs under extreme outliers or `GradScaler`.
 
 **Theoretical qualifications:**
 - Systematic (`cumsum` + `searchsorted`) sampling preserves exact marginal inclusion probabilities $`\mathbb{P}(z_t = 1) = p_t`$ (so $`\mathbb{E}[\widehat{dW}] = dW`$ holds unconditionally in exact arithmetic), while introducing pairwise correlations between selections; independent-Bernoulli minimum-variance optimality therefore does not automatically carry over.
@@ -93,22 +108,20 @@ Under FP16/BF16, the inverse-probability weight is split symmetrically as $`1/\s
 
 ### 1. Pure-PyTorch `dW` Speedup vs. cuBLAS (`M=4` deferred, zero custom kernels)
 
-| Shape (`T=4096`, `M=4`) | Exact cuBLAS | Deflated `12×` (`r=16`) | Deflated `16×` (`r=16`) | Deflated `24×` (`r=16`) | Pure OptHT `16×` (`r=0`) |
+| Shape (`T=4096`, `M=4`) | Exact cuBLAS | Deflated `12×` (`r=64`) | Deflated `16×` (`r=64`) | Deflated `24×` (`r=64`) | Pure OptHT `16×` (`r=0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `4096 × 4096` (7B square) | `9.61 ms` | `3.44 ms` (**`2.80×`**) | `3.43 ms` (**`2.80×`**) | `3.42 ms` (**`2.81×`**) | `2.76 ms` (**`3.49×`**) |
-| `11008 × 4096` (7B MLP) | `23.95 ms` | `6.22 ms` (**`3.85×`**) | `5.34 ms` (**`4.48×`**) | `4.42 ms` (**`5.42×`**) | `3.57 ms` (**`6.71×`**) |
-| `22016 × 4096` (7B `gate+up`) | `47.40 ms` | `11.21 ms` (**`4.23×`**) | `9.28 ms` (**`5.11×`**) | `7.50 ms` (**`6.32×`**) | `6.31 ms` (**`7.51×`**) |
+| `4096 × 4096` (7B square) | `9.59 ms` | `3.40 ms` (**`2.82×`**) | `3.41 ms` (**`2.82×`**) | `3.41 ms` (**`2.82×`**) | `2.76 ms` (**`3.47×`**) |
+| `11008 × 4096` (7B MLP) | `24.02 ms` | `6.34 ms` (**`3.79×`**) | `5.49 ms` (**`4.38×`**) | `4.62 ms` (**`5.20×`**) | `3.61 ms` (**`6.65×`**) |
+| `22016 × 4096` (7B `gate+up`) | `47.32 ms` | `11.44 ms` (**`4.14×`**) | `9.55 ms` (**`4.95×`**) | `7.79 ms` (**`6.07×`**) | `6.28 ms` (**`7.53×`**) |
 
-### 2. End-to-End Deflated Leafprop (`r=16`, `torch.compile`, AMP BF16)
+### 2. End-to-End Deflated Leafprop (`r=64`, `cut=24`, `torch.compile`, AMP BF16)
 
-Measured directly by `benchmarks/nanogpt_bench.py` and `benchmarks/cifar10_bench.py` (curves shown in the figure above):
+Measured directly by `benchmarks/nanogpt_bench.py` and `benchmarks/cifar10_bench.py` (curves shown in the figure above; `cut=24` drops **95.8%** of residual tokens):
 
-| Benchmark | Exact `AdamW` | Deflated Leafprop (`r=16`) | Quality Delta | E2E Speedup |
-| :--- | :---: | :---: | :---: | :---: |
-| NanoGPT 124M (C4, `T=32,768/step`, 200 steps) | `6.2314` (`135.7 s`) | `6.3026` (`129.4 s`, **`cut=16`**) | `+0.0712` nats | **`1.05×`** |
-| CIFAR-10 Mixer (34M, 8 epochs, `B=256`) | `76.89%` (`124.3 s`) | `74.81%` (`110.6 s`, **`cut=12`**) | `-2.08%` acc | **`1.12×`** |
-
-At `cut=16`, `r=16` deflation matches pure OptHT's `cut=8` gap (`+0.0712` vs `+0.0733` nats) at **double the token subsampling factor**.
+| Benchmark | Exact `AdamW` | Deflated Leafprop (`r=64, cut=24`) | Auto-Excluded | Quality Delta | E2E Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| NanoGPT 124M (C4, `T=32,768/step`, 200 steps) | `6.2332` (`135.4 s`) | `6.2776` (`131.0 s`) | `h.0.*` (4/48) | **`+0.0444` nats** | **`1.03×`** |
+| CIFAR-10 Mixer (34M, 8 epochs, `B=256`) | `76.89%` (`124.4 s`) | **`76.59%`** (`106.7 s`) | none (0/32) | **`-0.30%` acc** | **`1.17×`** |
 
 ### 3. NanoGPT 124M Batch-Size Scaling (C4, fixed ~6.14M tokens, `r=0`, `cut=8`, `torch.compile`)
 
@@ -161,8 +174,8 @@ Short-horizon cut sweep on `Qwen/Qwen3-0.6B` (30 AdamW steps, `T=2048`, `r=0`):
 ```bash
 python -m unittest -v tests/test_leafprop.py
 python benchmarks/bench_dw.py
-python benchmarks/nanogpt_bench.py --steps 200 --accum 8 --cut 16 --deflate-rank 16
-python benchmarks/cifar10_bench.py --arch mixer --epochs 8 --bs 256 --cut 12 --deflate-rank 16
+python benchmarks/nanogpt_bench.py --steps 200 --accum 8 --cut 24 --deflate-rank 64
+python benchmarks/cifar10_bench.py --arch mixer --epochs 8 --bs 256 --cut 24 --deflate-rank 64
 python benchmarks/plot_benchmarks.py
 ```
 

@@ -249,6 +249,49 @@ class TestLeafprop(unittest.TestCase):
         scaler.step(opt)
         scaler.update()
 
+    def test_auto_exclude_isotropic_and_qr_conditioning(self):
+        # 1. Householder QR must stay exact even at condition number 1e8
+        from leafprop import _ortho_qr
+        u, _ = torch.linalg.qr(torch.randn(256, 32, device=DEVICE), mode="reduced")
+        z = u * torch.logspace(0, -8, 32, device=DEVICE).unsqueeze(0)
+        q, ok = _ortho_qr(z)
+        self.assertTrue(bool(ok.item()))
+        self.assertLess((q.t() @ q - torch.eye(32, device=DEVICE)).abs().max().item(), 1e-5)
+
+        # 2. Mixed network: 1 isotropic layer + 4 low-rank layers -> only isotropic layer auto-excluded
+        class MixedNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.iso = nn.Linear(128, 128, bias=False)
+                self.lr1 = nn.Linear(128, 128, bias=False)
+                self.lr2 = nn.Linear(128, 128, bias=False)
+                self.lr3 = nn.Linear(128, 128, bias=False)
+                self.lr4 = nn.Linear(128, 128, bias=False)
+
+            def forward(self, x_iso, x_lr):
+                return self.iso(x_iso) + self.lr1(x_lr) + self.lr2(x_lr) + self.lr3(x_lr) + self.lr4(x_lr)
+
+        net = MixedNet().to(DEVICE)
+        orig_keys = list(net.state_dict().keys())
+        opt = Leafprop(
+            net, torch.optim.AdamW(net.parameters(), lr=1e-4),
+            cut=16.0, deflate_rank=16, auto_exclude_isotropic=True, min_dim=64, min_tokens=32,
+        )
+        self.assertEqual(list(net.state_dict().keys()), orig_keys)
+
+        v = torch.randn(4, 128, device=DEVICE)
+        for _ in range(6):
+            opt.zero_grad(set_to_none=True)
+            x_iso = torch.randn(256, 128, device=DEVICE)
+            x_lr = torch.randn(256, 4, device=DEVICE) @ v + 0.01 * torch.randn(256, 128, device=DEVICE)
+            net(x_iso, x_lr).square().mean().backward()
+            opt.step()
+
+        self.assertEqual(opt.auto_excluded, ["iso"])
+        self.assertEqual(net.iso.cut, 1.0)
+        self.assertEqual(net.lr1.cut, 16.0)
+        opt.unwrap()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from leafprop import Leafprop, optht_sample
 
 
-def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, iters: int = 25):
+def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 64, iters: int = 25):
     dev = "cuda"
     x = torch.randn(T, D, device=dev, dtype=torch.bfloat16)
     dy = torch.randn(T, N, device=dev, dtype=torch.bfloat16)
@@ -37,10 +37,9 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, 
         mod = nn.Sequential(nn.Linear(D, N, bias=False, device=dev, dtype=torch.bfloat16))
         opt = Leafprop(
             mod, torch.optim.SGD(mod.parameters(), lr=1e-3),
-            cut=cut, deflate_rank=rank, defer=True, min_dim=64,
+            cut=cut, deflate_rank=rank, auto_exclude_isotropic=False, defer=True, min_dim=64,
         )
-        leaf = opt._wrapped[0][3]
-        q = leaf.q_buf.to(dy.dtype) if leaf.q_buf is not None else None
+        leaf = opt._wrapped[0][-1]
 
         step_idx = [0]
 
@@ -48,6 +47,7 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, 
             opt.zero_grad(set_to_none=True)
             upd = (step_idx[0] % opt.q_update_every) == 0
             leaf._update_q = upd
+            q = leaf.q_buf.to(dy.dtype) if leaf.q_buf is not None else None
             for _ in range(accum):
                 if q is not None:
                     c = x @ q
@@ -62,10 +62,8 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, 
                     leaf._buf.append(((dy[idx].float() * sr).to(dy.dtype), (x_p.float() * sr).to(dy.dtype)))
                     leaf._g_lr_box[0].append(g_lr)
                     if upd:
-                        stride = max(1, T // 128)
-                        w_dy = dy_norm[::stride]
-                        w_dy = w_dy / w_dy.mean().clamp_min(1e-8)
-                        leaf._g_lr_box[1] = x[::stride].float() * w_dy.unsqueeze(1)
+                        w = (dy_norm / dy_norm.mean().clamp_min(1e-8)).clamp(max=10.0)
+                        leaf._g_lr_box[1] = (x.t() @ (c.float() * w.square().unsqueeze(1)).to(dy.dtype)).float()
                 else:
                     s = (
                         torch.linalg.vector_norm(dy, dim=-1, dtype=torch.float32)
@@ -103,14 +101,15 @@ def bench_shape(T: int, N: int, D: int, accum: int = 4, deflate_rank: int = 16, 
 
 if __name__ == "__main__":
     gpu = torch.cuda.get_device_name(0)
-    print(f"Pure-PyTorch Deflated Leafprop dW microbenchmark ({gpu}, BF16, deflate_rank=16):")
+    rank = 64
+    print(f"Pure-PyTorch Deflated Leafprop dW microbenchmark ({gpu}, BF16, deflate_rank={rank}):")
     rows = []
     for T, N, D in [
         (4096, 4096, 4096),
         (4096, 11008, 4096),
         (4096, 22016, 4096),
     ]:
-        rows.append(bench_shape(T, N, D, accum=4, deflate_rank=16))
+        rows.append(bench_shape(T, N, D, accum=4, deflate_rank=rank))
     out = Path(__file__).resolve().parent.parent / "runs/dw_bench.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"gpu": gpu, "accum": 4, "deflate_rank": 16, "rows": rows}, indent=2))
+    out.write_text(json.dumps({"gpu": gpu, "accum": 4, "deflate_rank": rank, "rows": rows}, indent=2))
