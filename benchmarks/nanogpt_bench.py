@@ -254,14 +254,18 @@ def main():
     def _avg_runs(runs: list[dict]) -> dict:
         n = len(runs)
         n_pts = len(runs[0]["trace"])
-        avg_trace = [
-            {
+        avg_trace = []
+        for i in range(n_pts):
+            vals = [r["trace"][i]["val_loss"] for r in runs]
+            pt = {
                 "step": runs[0]["trace"][i]["step"],
                 "time_s": round(sum(r["trace"][i]["time_s"] for r in runs) / n, 3),
-                "val_loss": round(sum(r["trace"][i]["val_loss"] for r in runs) / n, 5),
+                "val_loss": round(sum(vals) / n, 5),
             }
-            for i in range(n_pts)
-        ]
+            if n > 1:
+                pt["val_loss_min"] = round(min(vals), 5)
+                pt["val_loss_max"] = round(max(vals), 5)
+            avg_trace.append(pt)
         return {
             "label": runs[0]["label"],
             "cut": runs[0]["cut"],

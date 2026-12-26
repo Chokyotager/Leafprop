@@ -59,12 +59,18 @@ def _line_panel(
     lp_label: str,
     badge: str | None = None,
     legend_loc: str = "tr",
+    ex_band: list[tuple[float, float, float]] | None = None,
+    lp_band: list[tuple[float, float, float]] | None = None,
 ) -> str:
     pad_l, pad_r, pad_t, pad_b = 54, 18, 36, 44
     px, py, pw, ph = x0 + pad_l, y0 + pad_t, w - pad_l - pad_r, h - pad_t - pad_b
 
     all_x = [p[0] for p in ex_pts + lp_pts]
     all_y = [p[1] for p in ex_pts + lp_pts]
+    if ex_band:
+        all_y.extend([b[1] for b in ex_band] + [b[2] for b in ex_band])
+    if lp_band:
+        all_y.extend([b[1] for b in lp_band] + [b[2] for b in lp_band])
     xmin, xmax = 0.0, max(all_x) * 1.03
     ymin_raw, ymax_raw = min(all_y), max(all_y)
     yspan = max(ymax_raw - ymin_raw, 1e-6)
@@ -108,6 +114,19 @@ def _line_panel(
         f'<text x="{x0 + 15}" y="{py + ph / 2:.1f}" text-anchor="middle" font-size="11" fill="{COL_AXIS}" '
         f'transform="rotate(-90 {x0 + 15} {py + ph / 2:.1f})">{ylabel}</text>'
     )
+
+    # Shaded min-max range bands + crisp vertical whisker ticks (behind polylines)
+    for band, fill_col, stroke_col, op in [
+        (ex_band, "#cbd5e1", COL_EXACT, "0.45"),
+        (lp_band, "#93c5fd", COL_LP, "0.38"),
+    ]:
+        if band:
+            pts = [(sx(x), sy(hi)) for x, _, hi in band] + [(sx(x), sy(lo)) for x, lo, _ in reversed(band)]
+            d = "M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in pts) + " Z"
+            out.append(f'<path d="{d}" fill="{fill_col}" fill-opacity="{op}" stroke="none"/>')
+            for x, lo, hi in band:
+                xx, y_lo, y_hi = sx(x), sy(lo), sy(hi)
+                out.append(f'<line x1="{xx:.1f}" y1="{y_lo:.1f}" x2="{xx:.1f}" y2="{y_hi:.1f}" stroke="{stroke_col}" stroke-width="1" stroke-opacity="0.55"/>')
 
     # Polylines + markers
     ex_d = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in ex_pts)
@@ -207,7 +226,8 @@ def main():
     ng_lbl = ng["leafprop"]["label"]
     ng_ds = ng["meta"]["dataset"].split()[0]
     ng_seeds = ng["meta"].get("seeds", 1)
-    ng_tag = f"{ng_ds}, {ng_seeds}-seed" if ng_seeds > 1 else ng_ds
+    has_band = "val_loss_min" in ng_ex[0] and "val_loss_max" in ng_ex[0]
+    ng_tag = f"{ng_ds}, {ng_seeds}-seed min–max" if (ng_seeds > 1 and has_band) else (f"{ng_ds}, {ng_seeds}-seed" if ng_seeds > 1 else ng_ds)
     ng_prefix = f"NanoGPT {ng['meta']['params_m']:.0f}M ({ng_tag})"
 
     parts.append(_line_panel(
@@ -217,6 +237,8 @@ def main():
         [(p["step"], p["val_loss"]) for p in ng_ex],
         [(p["step"], p["val_loss"]) for p in ng_lp],
         ng_lbl, legend_loc="tr",
+        ex_band=[(p["step"], p["val_loss_min"], p["val_loss_max"]) for p in ng_ex] if has_band else None,
+        lp_band=[(p["step"], p["val_loss_min"], p["val_loss_max"]) for p in ng_lp] if has_band else None,
     ))
     parts.append(_line_panel(
         498, 58, 466, 236,
@@ -225,6 +247,8 @@ def main():
         [(p["time_s"], p["val_loss"]) for p in ng_ex],
         [(p["time_s"], p["val_loss"]) for p in ng_lp],
         ng_lbl, badge=f"{ng_sp:.2f}x faster E2E", legend_loc="tr",
+        ex_band=[(p["time_s"], p["val_loss_min"], p["val_loss_max"]) for p in ng_ex] if has_band else None,
+        lp_band=[(p["time_s"], p["val_loss_min"], p["val_loss_max"]) for p in ng_lp] if has_band else None,
     ))
 
     # Row 2: CIFAR-10
