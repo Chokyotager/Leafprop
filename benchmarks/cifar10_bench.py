@@ -159,6 +159,7 @@ def run_one(
     te_y: torch.Tensor,
     *,
     cut: float,
+    deflate_rank: int,
     use_compile: bool,
     epochs: int,
     bs: int,
@@ -168,18 +169,19 @@ def run_one(
     steps_per_epoch = tr_x.shape[0] // bs
     total_steps = epochs * steps_per_epoch
 
+    torch._dynamo.reset()
     torch.manual_seed(seed)
     model = copy.deepcopy(init_model).cuda()
     base = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05, fused=True)
-    opt = Leafprop(model, base, cut=cut, defer=False, min_dim=256) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
-    # Compile & warmup (excluded from wall-clock timer)
+    # Compile & warmup on augmented inputs (excluded from wall-clock timer)
     model.train()
     for _ in range(3):
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            loss = F.cross_entropy(run_model(tr_x[:bs]).float(), tr_y[:bs])
+            loss = F.cross_entropy(run_model(augment_batch(tr_x[:bs])).float(), tr_y[:bs])
         loss.backward()
         opt.step()
 
@@ -187,7 +189,7 @@ def run_one(
     torch.manual_seed(seed)
     model.load_state_dict(init_model.state_dict())
     base = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05, fused=True)
-    opt = Leafprop(model, base, cut=cut, defer=False, min_dim=256) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256) if cut > 1.0 else base
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total_steps, pct_start=0.1)
 
     l0, a0 = evaluate(model, te_x, te_y)
@@ -235,7 +237,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--arch", choices=["mixer", "vit"], default="mixer")
     p.add_argument("--epochs", type=int, default=8)
-    p.add_argument("--cut", type=float, default=12.0)
+    p.add_argument("--cut", type=float, default=16.0)
+    p.add_argument("--deflate-rank", type=int, default=16)
     p.add_argument("--bs", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--no-compile", action="store_true")
@@ -260,11 +263,11 @@ def main():
 
     res_ex = run_one(
         "Exact AdamW", init_model, tr_x, tr_y, te_x, te_y,
-        cut=1.0, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
+        cut=1.0, deflate_rank=0, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
     )
     res_lp = run_one(
-        f"Leafprop (cut={args.cut:g})", init_model, tr_x, tr_y, te_x, te_y,
-        cut=args.cut, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
+        f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_x, tr_y, te_x, te_y,
+        cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, epochs=args.epochs, bs=args.bs, lr=args.lr, seed=args.seed,
     )
     speedup = res_ex["time_s"] / res_lp["time_s"]
     print(f"  --> E2E wall-clock speedup: {speedup:.2f}x  (test_acc delta: {res_lp['trace'][-1]['test_acc'] - res_ex['trace'][-1]['test_acc']:+.2f}%)")

@@ -161,6 +161,58 @@ class TestLeafprop(unittest.TestCase):
         self.assertAlmostEqual(acc_b, 63.0, delta=6.0)
         opt.unwrap()
 
+    def test_deflated_linear_variance_reduction_and_compile(self):
+        # Verify deflate_rank=16: (1) unbiased for defer=False & defer=True,
+        # (2) collapses variance on low-rank X, (3) state_dict unchanged, (4) fullgraph compile OK.
+        mod = nn.Sequential(nn.Linear(128, 128, bias=False)).to(DEVICE)
+        orig_keys = list(mod.state_dict().keys())
+
+        # Low-rank-8 activations + tiny isotropic noise -> deflation should crush variance >10x
+        u = torch.randn(512, 8, device=DEVICE)
+        v = torch.randn(8, 128, device=DEVICE)
+        x = u @ v + 0.05 * torch.randn(512, 128, device=DEVICE)
+        dy = torch.randn(512, 128, device=DEVICE)
+        dw_ref = dy.t() @ x
+
+        for defer in (False, True):
+            opt = Leafprop(
+                mod, torch.optim.SGD(mod.parameters(), lr=1e-2),
+                cut=8.0, deflate_rank=16, defer=defer, min_dim=64, min_tokens=32,
+            )
+            self.assertEqual(list(mod.state_dict().keys()), orig_keys)
+            # Warmup 3 steps so Q snaps onto the rank-8 subspace
+            for _ in range(3):
+                opt.zero_grad()
+                mod(x).backward(dy)
+                opt.flush()
+            # Measure single-step rel_var after Q converges
+            opt.zero_grad()
+            mod(x).backward(dy)
+            opt.flush()
+            rel_err = ((mod[0].weight.grad - dw_ref).norm() / dw_ref.norm()).item()
+            self.assertLess(rel_err, 0.25)
+
+            # Check unbiased mean over 100 steps
+            dw_mean = torch.zeros_like(dw_ref)
+            for _ in range(100):
+                opt.zero_grad()
+                mod(x).backward(dy)
+                opt.flush()
+                dw_mean += mod[0].weight.grad / 100
+            self.assertLess(((dw_mean - dw_ref).norm() / dw_ref.norm()).item(), 0.08)
+            opt.unwrap()
+
+        if DEVICE == "cuda":
+            opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, deflate_rank=16, defer=False, min_dim=64)
+            cm = torch.compile(mod, fullgraph=True)
+            for _ in range(3):
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    cm(x).square().mean().backward()
+                opt.step()
+            self.assertTrue(torch.isfinite(mod[0].weight.grad).all())
+            opt.unwrap()
+
     def test_all_zero_grad_stays_finite_zero(self):
         mod = nn.Sequential(nn.Linear(128, 128)).to(DEVICE)
         opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, min_dim=64, min_tokens=32)

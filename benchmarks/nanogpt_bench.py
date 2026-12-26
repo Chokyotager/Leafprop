@@ -145,18 +145,21 @@ def run_one(
     va_tok: torch.Tensor,
     *,
     cut: float,
+    deflate_rank: int,
     use_compile: bool,
     steps: int,
     eval_every: int,
     bs: int,
+    accum: int,
     block_size: int,
     lr: float,
     seed: int,
 ):
+    torch._dynamo.reset()
     torch.manual_seed(seed)
     model = copy.deepcopy(init_model).cuda()
     base = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
-    opt = Leafprop(model, base, cut=cut, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
     run_model = torch.compile(model) if use_compile else model
 
     # Warmup / compile (excluded from wall-clock timer)
@@ -173,22 +176,25 @@ def run_one(
     torch.manual_seed(seed)
     model.load_state_dict(init_model.state_dict())
     base = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
-    opt = Leafprop(model, base, cut=cut, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
+    opt = Leafprop(model, base, cut=cut, deflate_rank=deflate_rank, defer=False, min_dim=256, exclude=("lm_head",)) if cut > 1.0 else base
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
 
     v0 = eval_loss(model, va_tok, bs, block_size)
     trace = [{"step": 0, "time_s": 0.0, "val_loss": v0}]
     train_time = 0.0
+    mb_id = 0
     model.train()
 
     for step in range(1, steps + 1):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
-        x, y = get_batch(tr_tok, step, bs, block_size)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1))
-        loss.backward()
+        for _ in range(accum):
+            mb_id += 1
+            x, y = get_batch(tr_tok, mb_id, bs, block_size)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                loss = F.cross_entropy(run_model(x).reshape(-1, model.lm_head.out_features), y.reshape(-1)) / float(accum)
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
@@ -212,15 +218,18 @@ def run_one(
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--steps", type=int, default=600)
-    p.add_argument("--eval-every", type=int, default=50)
-    p.add_argument("--cut", type=float, default=8.0)
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--eval-every", type=int, default=20)
+    p.add_argument("--cut", type=float, default=16.0)
+    p.add_argument("--deflate-rank", type=int, default=16)
     p.add_argument("--bs", type=int, default=8)
+    p.add_argument("--accum", type=int, default=8)
     p.add_argument("--block-size", type=int, default=512)
-    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--lr", type=float, default=1.2e-3)
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--train-bin", type=str, default=None)
     p.add_argument("--val-bin", type=str, default=None)
+    p.add_argument("--dataset-name", type=str, default=None)
     p.add_argument("--out", type=str, default="runs/nanogpt_trace.json")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
@@ -228,22 +237,25 @@ def main():
     use_compile = not args.no_compile
     root = Path(__file__).resolve().parent.parent
     tr_tok, va_tok, vocab, dname = load_tokens(root / "data", args.train_bin, args.val_bin)
+    if args.dataset_name:
+        dname = args.dataset_name
 
     torch.manual_seed(args.seed)
     init_model = NanoGPT(vocab=vocab, block_size=args.block_size)
     n_params = sum(p.numel() for p in init_model.parameters()) / 1e6
     tag = "torch.compile" if use_compile else "eager"
-    print(f"\n=== NanoGPT ({n_params:.1f}M params, {dname}, AMP BF16, T={args.bs * args.block_size}/step, {tag}) ===")
+    tok_step = args.bs * args.accum * args.block_size
+    print(f"\n=== NanoGPT ({n_params:.1f}M params, {dname}, AMP BF16, T={tok_step}/step, {tag}) ===")
 
     res_ex = run_one(
         "Exact AdamW", init_model, tr_tok, va_tok,
-        cut=1.0, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
-        bs=args.bs, block_size=args.block_size, lr=args.lr, seed=args.seed,
+        cut=1.0, deflate_rank=0, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
+        bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=args.seed,
     )
     res_lp = run_one(
-        f"Leafprop (cut={args.cut:g})", init_model, tr_tok, va_tok,
-        cut=args.cut, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
-        bs=args.bs, block_size=args.block_size, lr=args.lr, seed=args.seed,
+        f"Leafprop (r={args.deflate_rank}, cut={args.cut:g})", init_model, tr_tok, va_tok,
+        cut=args.cut, deflate_rank=args.deflate_rank, use_compile=use_compile, steps=args.steps, eval_every=args.eval_every,
+        bs=args.bs, accum=args.accum, block_size=args.block_size, lr=args.lr, seed=args.seed,
     )
     speedup = res_ex["time_s"] / res_lp["time_s"]
     print(f"  --> E2E wall-clock speedup: {speedup:.2f}x  (val_loss delta at step {args.steps}: {res_lp['trace'][-1]['val_loss'] - res_ex['trace'][-1]['val_loss']:+.4f})")
@@ -255,7 +267,7 @@ def main():
             "gpu": torch.cuda.get_device_name(0),
             "params_m": round(n_params, 1),
             "dataset": dname,
-            "tokens_per_step": args.bs * args.block_size,
+            "tokens_per_step": tok_step,
             "compile": use_compile,
             "speedup": round(speedup, 3),
         },

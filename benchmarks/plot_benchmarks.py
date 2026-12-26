@@ -120,9 +120,10 @@ def _line_panel(
         out.append(f'<circle cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="2.6" fill="{COL_LP}"/>')
 
     # Legend
-    lx = px + pw - 148 if legend_loc.endswith("r") else px + 10
+    leg_w = max(142, int(len(lp_label) * 6.2 + 44))
+    lx = px + pw - leg_w - 6 if legend_loc.endswith("r") else px + 10
     ly = py + 8 if legend_loc.startswith("t") else py + ph - 46
-    out.append(f'<rect x="{lx}" y="{ly}" width="142" height="38" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#e2e8f0"/>')
+    out.append(f'<rect x="{lx}" y="{ly}" width="{leg_w}" height="38" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#e2e8f0"/>')
     out.append(f'<line x1="{lx + 8}" y1="{ly + 13}" x2="{lx + 26}" y2="{ly + 13}" stroke="{COL_EXACT}" stroke-width="2.1" stroke-dasharray="5,3"/>')
     out.append(f'<text x="{lx + 32}" y="{ly + 16.5}" font-size="10.5" fill="{COL_TEXT}">Exact AdamW</text>')
     out.append(f'<line x1="{lx + 8}" y1="{ly + 28}" x2="{lx + 26}" y2="{ly + 28}" stroke="{COL_LP}" stroke-width="2.4"/>')
@@ -131,15 +132,22 @@ def _line_panel(
     return "\n".join(out)
 
 
-def _bar_panel(x0: float, y0: float, w: float, h: float, dw_rows: list[dict], gpu: str) -> str:
+def _bar_panel(x0: float, y0: float, w: float, h: float, dw_rows: list[dict], gpu: str, rank: int = 16) -> str:
     pad_l, pad_r, pad_t, pad_b = 148, 44, 38, 34
     px, py, pw, ph = x0 + pad_l, y0 + pad_t, w - pad_l - pad_r, h - pad_t - pad_b
-    max_sp = max(r["sp16"] for r in dw_rows) * 1.15
+    has_24 = "sp24" in dw_rows[0]
+    cols = (
+        [("#93c5fd", "sp12", "12x cut"), ("#3b82f6", "sp16", "16x cut"), ("#1d4ed8", "sp24", "24x cut")]
+        if has_24
+        else [("#93c5fd", "sp8", "8x cut"), ("#3b82f6", "sp12", "12x cut"), ("#1d4ed8", "sp16", "16x cut")]
+    )
+    max_sp = max(r[cols[-1][1]] for r in dw_rows) * 1.15
 
     short_gpu = gpu.replace("NVIDIA GeForce ", "")
+    r_tag = f", r={rank}" if rank else ""
     out = [
         f'<rect x="{x0}" y="{y0}" width="{w}" height="{h}" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>',
-        f'<text x="{x0 + 14}" y="{y0 + 23}" font-size="12" font-weight="600" fill="{COL_TEXT}">Pure-PyTorch dW Speedup vs. cuBLAS (BF16, M=4 deferred, {short_gpu})</text>',
+        f'<text x="{x0 + 14}" y="{y0 + 23}" font-size="12" font-weight="600" fill="{COL_TEXT}">Pure-PyTorch Deflated Leafprop dW Speedup vs. cuBLAS (BF16, M=4{r_tag}, {short_gpu})</text>',
     ]
 
     # Grid
@@ -154,7 +162,6 @@ def _bar_panel(x0: float, y0: float, w: float, h: float, dw_rows: list[dict], gp
 
     row_h = ph / len(dw_rows)
     bar_h = min(13.0, row_h * 0.25)
-    cols = [("#93c5fd", "sp8", "8x cut"), ("#3b82f6", "sp12", "12x cut"), ("#1d4ed8", "sp16", "16x cut")]
 
     for i, r in enumerate(dw_rows):
         cy = py + (i + 0.5) * row_h
@@ -244,7 +251,7 @@ def main():
 
     # Row 3: Pure-PyTorch dW speedup bar chart
     if dw:
-        parts.append(_bar_panel(16, 558, 948, 196, dw["rows"], dw["gpu"]))
+        parts.append(_bar_panel(16, 558, 948, 196, dw["rows"], dw["gpu"], dw.get("deflate_rank", 0)))
 
     parts.append("</svg>")
     out_svg = root / "docs/leafprop_benchmarks.svg"
