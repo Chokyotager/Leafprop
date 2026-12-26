@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Leafprop: unbiased subsampled weight backpropagation on dense hardware"
+authors:
+  - family-names: "Lam"
+    given-names: "Hilbert Yuen In"
+    orcid: "https://orcid.org/0000-0001-6129-2703"
+url: "https://github.com/Chokyotager/Leafprop"
+license: MIT

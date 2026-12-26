@@ -1,0 +1,174 @@
+"""Unit tests for Leafprop (exactness, unbiasedness, AMP/FP16 safety, deferral, API)."""
+
+import unittest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from leafprop import Leafprop, LeafModule
+
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class TestLeafprop(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+
+    def test_linear_exact_dx_and_unbiased_dw(self):
+        mod = nn.Sequential(nn.Linear(64, 128)).to(DEVICE)
+        x = torch.randn(512, 64, device=DEVICE)
+        dy = torch.randn(512, 128, device=DEVICE)
+
+        x_ref = x.clone().requires_grad_(True)
+        mod(x_ref).backward(dy)
+        dx_ref = x_ref.grad.clone()
+        dw_ref = mod[0].weight.grad.clone()
+        db_ref = mod[0].bias.grad.clone()
+
+        for defer in (False, True):
+            opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, defer=defer, min_dim=32, min_tokens=32)
+            opt.zero_grad()
+            x_t = x.clone().requires_grad_(True)
+            mod(x_t).backward(dy)
+            opt.flush()
+            self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-5)
+            self.assertLess((mod[0].bias.grad - db_ref).abs().max().item(), 1e-5)
+
+            dw_mean = torch.zeros_like(dw_ref)
+            for _ in range(200):
+                opt.zero_grad()
+                mod(x).backward(dy * 0.5)
+                mod(x).backward(dy * 0.5)
+                opt.flush()
+                dw_mean += mod[0].weight.grad / 200
+            rel_err = ((dw_mean - dw_ref).norm() / dw_ref.norm()).item()
+            self.assertLess(rel_err, 0.25)
+            opt.unwrap()
+            self.assertIsInstance(mod[0], nn.Linear)
+
+    def test_conv2d_exact_dx_and_unbiased_dw(self):
+        mod = nn.Sequential(nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)).to(DEVICE)
+        x = torch.randn(8, 32, 16, 16, device=DEVICE)
+        dy = torch.randn_like(mod(x))
+
+        x_ref = x.clone().requires_grad_(True)
+        mod(x_ref).backward(dy)
+        dx_ref = x_ref.grad.clone()
+        dw_ref = mod[0].weight.grad.clone()
+        db_ref = mod[0].bias.grad.clone()
+
+        opt = Leafprop(mod, torch.optim.SGD(mod.parameters(), lr=1e-2), cut=8.0, defer=True, min_dim=32, min_tokens=32)
+        opt.zero_grad()
+        x_t = x.clone().requires_grad_(True)
+        mod(x_t).backward(dy)
+        opt.flush()
+        self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-5)
+        self.assertLess((mod[0].bias.grad - db_ref).abs().max().item(), 1e-5)
+
+        dw_mean = torch.zeros_like(dw_ref)
+        for _ in range(200):
+            opt.zero_grad()
+            mod(x).backward(dy)
+            opt.flush()
+            dw_mean += mod[0].weight.grad / 200
+        rel_err = ((dw_mean - dw_ref).norm() / dw_ref.norm()).item()
+        self.assertLess(rel_err, 0.25)
+        opt.unwrap()
+
+    def test_generic_module_exact_dx_and_guards(self):
+        mod = nn.Sequential(nn.Conv1d(16, 32, 3, padding=1)).to(DEVICE)
+        x = torch.randn(64, 16, 32, device=DEVICE)
+        dy = torch.randn_like(mod(x))
+
+        x_ref = x.clone().requires_grad_(True)
+        mod(x_ref).backward(dy)
+        dx_ref = x_ref.grad.clone()
+
+        opt = Leafprop(
+            mod, torch.optim.AdamW(mod.parameters(), lr=1e-3),
+            cut=4.0, defer=False, min_dim=9999, generic_types=(nn.Conv1d,),
+        )
+        opt.zero_grad()
+        x_t = x.clone().requires_grad_(True)
+        mod(x_t).backward(dy)
+        self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-5)
+        self.assertIsNotNone(mod[0].weight.grad)
+        opt.unwrap()
+
+        # Must reject Dropout and BatchNorm inside LeafModule
+        with self.assertRaises(ValueError):
+            LeafModule(nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.1)))
+        with self.assertRaises(ValueError):
+            LeafModule(nn.Sequential(nn.Conv2d(8, 8, 3), nn.BatchNorm2d(8)))
+
+    def test_state_dict_tied_frozen_and_lr_scheduler(self):
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(64, 64)
+                self.fc = nn.Linear(64, 64)
+                self.frozen = nn.Linear(64, 64)
+                self.frozen.weight.requires_grad_(False)
+                self.head = nn.Linear(64, 64, bias=False)
+                self.head.weight = self.emb.weight
+
+            def forward(self, ids):
+                return self.head(F.silu(self.frozen(F.silu(self.fc(self.emb(ids))))))
+
+        net = Net().to(DEVICE)
+        orig_keys = list(net.state_dict().keys())
+        opt = Leafprop(net, torch.optim.AdamW(net.parameters(), lr=1e-3), cut=4.0, min_dim=32, min_tokens=16)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=5)
+        self.assertEqual(list(net.state_dict().keys()), orig_keys)
+
+        ids = torch.randint(0, 64, (4, 32), device=DEVICE)
+        opt.zero_grad()
+        loss = F.cross_entropy(net(ids).reshape(-1, 64), ids.reshape(-1))
+        loss.backward()
+        opt.step()
+        sched.step()
+        self.assertIsNone(net.frozen.weight.grad)
+        self.assertIsNotNone(net.emb.weight.grad)
+        self.assertIsNotNone(net.fc.weight.grad)
+        opt.unwrap()
+
+    def test_all_zero_grad_stays_finite_zero(self):
+        mod = nn.Sequential(nn.Linear(128, 128)).to(DEVICE)
+        opt = Leafprop(mod, torch.optim.AdamW(mod.parameters(), lr=1e-3), cut=8.0, min_dim=64, min_tokens=32)
+        opt.zero_grad()
+        mod(torch.randn(256, 128, device=DEVICE)).backward(torch.zeros(256, 128, device=DEVICE))
+        self.assertIsNotNone(mod[0].weight.grad)
+        self.assertTrue(torch.isfinite(mod[0].weight.grad).all())
+        self.assertEqual(mod[0].weight.grad.abs().max().item(), 0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA FP16/GradScaler test")
+    def test_fp16_outliers_and_grad_scaler(self):
+        lin = nn.Sequential(nn.Linear(256, 256, device="cuda"))
+        opt = Leafprop(lin, torch.optim.AdamW(lin.parameters(), lr=1e-3), cut=12.0, defer=False, min_dim=64, min_tokens=32)
+
+        # Extreme outlier + padding zeros: p_t << 1.5e-5 must never overflow FP16
+        x = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 1e-3
+        x[0], x[1:200] = 50.0, 0.0
+        dy = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 1e-3
+        dy[0], dy[1:200] = 50.0, 0.0
+        opt.zero_grad()
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            y = lin(x)
+        y.backward(dy)
+        self.assertTrue(torch.isfinite(lin[0].weight.grad).all())
+
+        # GradScaler compatibility with default defer=False
+        scaler = torch.amp.GradScaler("cuda")
+        opt.zero_grad()
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            loss = lin(torch.randn(256, 256, device="cuda")).square().mean()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        self.assertTrue(torch.isfinite(lin[0].weight.grad).all())
+        scaler.step(opt)
+        scaler.update()
+
+
+if __name__ == "__main__":
+    unittest.main()
