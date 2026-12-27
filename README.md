@@ -1,5 +1,7 @@
 # Leafprop
 
+[![DOI](https://zenodo.org/badge/github/1511890741.svg)](https://doi.org/10.5281/zenodo.25670665)
+
 **Leafprop** is a single-file, pure-PyTorch optimiser wrapper that speeds up backpropagation by subsampling weight gradients (`dW`) without editing model code, pruning weights, or adding training bias. Drop it around any `nn.Module` and any `torch.optim.Optimizer` (`AdamW`, `SGD`, `Muon`, etc.).
 
 - **Exact forward pass & exact activation gradients (`dX`):** Only weight gradients (`dW`) — the leaves of the autograd graph — are approximated.
@@ -12,6 +14,10 @@
 ---
 
 ## Quick Start
+
+```bash
+pip install leafprop
+```
 
 ```python
 import torch
