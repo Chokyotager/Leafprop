@@ -53,9 +53,11 @@ for x, y in loader:
 
 For a `Linear` layer with orthonormal basis $`Q \in \mathbb{R}^{D \times r}`$ fixed prior to sampling, let $`C = X Q`$ and $`X_\perp = X - C Q^\top`$:
 
-```math
-\widehat{dW} = \underbrace{(dY^\top C)\, Q^\top}_{\text{exact across all } T \text{ tokens}} + \underbrace{\sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, X_{\perp, t}^\top}_{\text{unbiased OptHT on residual}}, \qquad \mathbb{E}[\widehat{dW}] = dY^\top X
-```
+<p align="center">
+
+$`\displaystyle \widehat{dW} = \underbrace{(dY^\top C)\, Q^\top}_{\text{exact across all } T \text{ tokens}} + \underbrace{\sum_{t : z_t = 1} \frac{1}{p_t}\, dY_t\, X_{\perp, t}^\top}_{\text{unbiased OptHT on residual}}, \qquad \mathbb{E}[\widehat{dW}] = dY^\top X`$
+
+</p>
 
 - **Subspace refresh:** Every `q_update_every` steps (default `1`, refreshing once per step on microbatch `0` so subsequent microbatches reuse fresh $`Q_t`$ with zero QR overhead), $`Q`$ is updated by one step of subspace iteration weighted by $`\lVert dY_t \rVert_2^2`$ and orthonormalised via exact Householder QR (`torch.linalg.qr`).
 - **Residual importance sampling:** Tokens are scored by $`s_t = \lVert dY_t \rVert_2 \lVert X_{\perp, t} \rVert_2`$ using exact full-channel norms (with a BF16 cancellation floor of $`10^{-2} \lVert X_t \rVert_2^2`$), given a uniform probability floor $`p_{\min} = 0.05 / c`$ for strictly positive support, and drawn via zero-sync systematic sampling (`cumsum` + `searchsorted`).
