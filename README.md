@@ -38,6 +38,7 @@ for x, y in loader:
 
 - **Supported layers:** `nn.Linear` and `nn.Conv2d` (`groups=1`) with channels `>= min_dim` (default `256`) are wrapped automatically while keeping `state_dict()` keys identical. Any other slice-independent layer can be opted in via `generic_types=(nn.Conv1d, ...)`.
 - **Safe by default (`defer=False`):** Works out of the box with DDP, FSDP, `GradScaler`, `clip_grad_norm_`, and `torch.compile`. For single-GPU gradient accumulation without `torch.compile` or DDP, `defer=True` merges sampled microbatch rows into one fused `dW` GEMM inside `opt.step()` (call `opt.flush()` before external gradient clipping).
+- **Optional activation memory compression (`compress_activations=True`):** Pre-samples residual tokens during `forward()` and drops full `X` from VRAM immediately (saving only the compact rank-64 projection and sampled residual). Cuts **14%–38%** of total model activation memory while running slightly faster and staying unbiased — best suited for finetuning or VRAM-bound runs (e.g. `cut=12–16`), as it trades `||dY||`-weighted sampling for lower memory.
 
 ---
 

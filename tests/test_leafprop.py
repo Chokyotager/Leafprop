@@ -292,6 +292,91 @@ class TestLeafprop(unittest.TestCase):
         self.assertEqual(net.lr1.cut, 16.0)
         opt.unwrap()
 
+    def test_compress_activations_unbiased_memory_and_compile(self):
+        # Verify compress_activations=True: exact dX/db, unbiased dW (defer=False/True, r=16 & r=0),
+        # FP16 safety, fullgraph compile, and substantially lower saved-activation VRAM.
+        mod = nn.Sequential(nn.Linear(128, 128)).to(DEVICE)
+        u = torch.randn(512, 8, device=DEVICE)
+        v = torch.randn(8, 128, device=DEVICE)
+        x = u @ v + 0.05 * torch.randn(512, 128, device=DEVICE)
+        dy = torch.randn(512, 128, device=DEVICE)
+
+        x_ref = x.clone().requires_grad_(True)
+        mod(x_ref).backward(dy)
+        dx_ref = x_ref.grad.clone()
+        dw_ref = mod[0].weight.grad.clone()
+        db_ref = mod[0].bias.grad.clone()
+
+        for rank, defer in [(16, False), (16, True), (0, False)]:
+            opt = Leafprop(
+                mod, torch.optim.SGD(mod.parameters(), lr=1e-2),
+                cut=8.0, deflate_rank=rank, warmup_steps=0, compress_activations=True,
+                defer=defer, min_dim=64, min_tokens=32,
+            )
+            opt.zero_grad()
+            x_t = x.clone().requires_grad_(True)
+            mod(x_t).backward(dy)
+            opt.flush()
+            self.assertLess((x_t.grad - dx_ref).abs().max().item(), 1e-4)
+            self.assertLess((mod[0].bias.grad - db_ref).abs().max().item(), 1e-4)
+
+            dw_mean = torch.zeros_like(dw_ref)
+            for _ in range(150):
+                opt.zero_grad()
+                mod(x).backward(dy)
+                opt.flush()
+                dw_mean += mod[0].weight.grad / 150
+            self.assertLess(((dw_mean - dw_ref).norm() / dw_ref.norm()).item(), 0.20)
+            opt.unwrap()
+
+        if DEVICE == "cuda":
+            # Verify substantial saved-activation VRAM reduction on a pure-Linear stack
+            stack = nn.Sequential(*[nn.Linear(512, 512, bias=False) for _ in range(8)]).cuda().bfloat16()
+            xb = torch.randn(4096, 512, device="cuda", dtype=torch.bfloat16)
+            torch.cuda.empty_cache()
+            base_m = torch.cuda.memory_allocated()
+            out_ex = stack(xb)
+            ex_acts = torch.cuda.memory_allocated() - base_m
+            del out_ex
+            torch.cuda.empty_cache()
+
+            opt = Leafprop(
+                stack, torch.optim.AdamW(stack.parameters(), lr=1e-3),
+                cut=24.0, deflate_rank=64, warmup_steps=0, compress_activations=True, min_dim=256,
+            )
+            base_m = torch.cuda.memory_allocated()
+            out_cm = stack(xb)
+            cm_acts = torch.cuda.memory_allocated() - base_m
+            del out_cm
+            self.assertLess(cm_acts, 0.40 * ex_acts)
+            opt.unwrap()
+
+            # Verify fullgraph compile + FP16 outlier safety
+            lin = nn.Sequential(nn.Linear(256, 256, device="cuda"))
+            opt = Leafprop(
+                lin, torch.optim.AdamW(lin.parameters(), lr=1e-3),
+                cut=12.0, deflate_rank=16, warmup_steps=0, compress_activations=True, min_dim=64, min_tokens=32,
+            )
+            cm = torch.compile(lin, fullgraph=True)
+            x_bf = torch.randn(512, 256, device="cuda")
+            for _ in range(3):
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    cm(x_bf).square().mean().backward()
+                opt.step()
+            self.assertTrue(torch.isfinite(lin[0].weight.grad).all())
+
+            x_fp = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 1e-3
+            x_fp[0], x_fp[1:200] = 50.0, 0.0
+            dy_fp = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 1e-3
+            dy_fp[0], dy_fp[1:200] = 50.0, 0.0
+            opt.zero_grad()
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                y_fp = lin(x_fp)
+            y_fp.backward(dy_fp)
+            self.assertTrue(torch.isfinite(lin[0].weight.grad).all())
+            opt.unwrap()
+
 
 if __name__ == "__main__":
     unittest.main()

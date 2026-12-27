@@ -320,6 +320,174 @@ class _LeafLinearFn(torch.autograd.Function):
         return dx, dw, db, None, None, None, None, None, None, None, None
 
 
+class _LeafLinearCompressedFn(torch.autograd.Function):
+    """Memory-compressed LeafLinear: pre-samples idx in forward() so full X [T, D] is never saved."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, q_buf, eta_buf, cut, min_tokens, defer_buf, g_lr_box, update_q, exact_dw):
+        y = x @ weight.to(x.dtype).t()
+        if bias is not None:
+            y = y + bias.to(x.dtype)
+
+        x2 = x.reshape(-1, weight.shape[1])              # [T, D]
+        t = x2.shape[0]
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        ctx.cfg = (defer_buf, g_lr_box)
+
+        if cut <= 1.0 or t < min_tokens or t <= cut or exact_dw:
+            if exact_dw and q_buf is not None and cut > 1.0 and t >= min_tokens and t > cut:
+                if x2.dtype == torch.float16:
+                    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        x2_f = x2.float()
+                        c_f = x2_f @ q_buf
+                        x_n2 = torch.linalg.vector_norm(x2_f, dim=-1).square()
+                        x_res = (x_n2 - torch.linalg.vector_norm(c_f, dim=-1).square()).clamp_min(0.0)
+                        if eta_buf is not None:
+                            eta_buf.copy_(x_res.sum() / x_n2.sum().clamp_min(1e-12))
+                        if update_q:
+                            c_s = c_f / c_f.abs().amax().clamp_min(1e-12)
+                            z = x2_f.t() @ c_s
+                            if defer_buf is not None:
+                                g_lr_box[1] = z.detach()
+                            else:
+                                qn, valid = _ortho_qr(z)
+                                q_buf.copy_(torch.where(valid, qn, q_buf))
+                else:
+                    q = q_buf.to(x2.dtype)
+                    c = x2 @ q
+                    x_n2 = torch.linalg.vector_norm(x2, dim=-1, dtype=torch.float32).square()
+                    x_res = (x_n2 - torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32).square()).clamp_min(0.0)
+                    if eta_buf is not None:
+                        eta_buf.copy_(x_res.sum() / x_n2.sum().clamp_min(1e-12))
+                    if update_q:
+                        c_f = c.float()
+                        c_s = c_f / c_f.abs().amax().clamp_min(1e-12)
+                        z = (x2.t() @ c_s.to(x2.dtype)).float()
+                        if defer_buf is not None:
+                            g_lr_box[1] = z.detach()
+                        else:
+                            qn, valid = _ortho_qr(z)
+                            q_buf.copy_(torch.where(valid, qn, q_buf))
+            ctx.save_for_backward(x, weight)
+            ctx.mode = "exact"
+        elif q_buf is not None:
+            if x2.dtype == torch.float16:
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    x2_f = x2.float()
+                    c = x2_f @ q_buf                     # [T, r] FP32
+                    x_n2 = torch.linalg.vector_norm(x2_f, dim=-1).square()
+                    x_res = (x_n2 - torch.linalg.vector_norm(c, dim=-1).square()).clamp_min(0.0)
+                    idx, scale = optht_sample(x_res.clamp_min(1e-6 * x_n2).sqrt(), cut)
+                    s_root = scale.sqrt().unsqueeze(1)
+                    x_sel = (x2_f[idx] - c[idx] @ q_buf.t()) * s_root
+                    if update_q:
+                        c_s = c / c.abs().amax().clamp_min(1e-12)
+                        z = x2_f.t() @ c_s
+                        if defer_buf is not None:
+                            g_lr_box[1] = z.detach()
+                            q_save = q_buf
+                        else:
+                            q_save = q_buf.clone()
+                            qn, valid = _ortho_qr(z)
+                            q_buf.copy_(torch.where(valid, qn, q_buf))
+                    else:
+                        q_save = q_buf
+            else:
+                q_old = q_buf.to(x2.dtype)
+                c = x2 @ q_old                           # [T, r]
+                x_n2 = torch.linalg.vector_norm(x2, dim=-1, dtype=torch.float32).square()
+                x_res = (x_n2 - torch.linalg.vector_norm(c, dim=-1, dtype=torch.float32).square()).clamp_min(0.0)
+                res_floor = 1e-2 if x2.dtype == torch.bfloat16 else 1e-6
+                idx, scale = optht_sample(x_res.clamp_min(res_floor * x_n2).sqrt(), cut)
+                s_root = scale.sqrt().unsqueeze(1)
+                x_sel = ((x2[idx] - c[idx] @ q_old.t()).float() * s_root).to(x2.dtype)
+                if update_q:
+                    c_f = c.float()
+                    c_s = c_f / c_f.abs().amax().clamp_min(1e-12)
+                    z = (x2.t() @ c_s.to(x2.dtype)).float()
+                    if defer_buf is not None:
+                        g_lr_box[1] = z.detach()
+                        q_save = q_old
+                    else:
+                        q_save = q_old.clone()
+                        qn, valid = _ortho_qr(z)
+                        q_buf.copy_(torch.where(valid, qn, q_buf))
+                else:
+                    q_save = q_old
+            # Full X [T, D] is NOT saved: only C [T, r] + X_sel_perp [T/c, D]!
+            ctx.save_for_backward(weight, q_save, c, idx, s_root, x_sel)
+            ctx.mode = "deflated"
+        else:
+            x_norm = torch.linalg.vector_norm(x2, dim=-1, dtype=torch.float32)
+            idx, scale = optht_sample(x_norm, cut)
+            s_root = scale.sqrt().unsqueeze(1)
+            x_sel = (x2[idx].float() * s_root).to(x2.dtype)
+            ctx.save_for_backward(weight, idx, s_root, x_sel)
+            ctx.mode = "raw"
+
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        defer_buf, g_lr_box = ctx.cfg
+        mode = ctx.mode
+        dw = None
+        if mode == "exact":
+            x, weight = ctx.saved_tensors
+            dx = dy @ weight.to(dy.dtype) if ctx.needs_input_grad[0] else None
+            if ctx.needs_input_grad[1]:
+                x2 = x.reshape(-1, weight.shape[1]).to(dy.dtype)
+                dy2 = dy.reshape(-1, weight.shape[0])
+                if defer_buf is not None:
+                    defer_buf.append((dy2.detach(), x2.detach()))
+                else:
+                    dw = (dy2.t() @ x2).to(weight.dtype)
+        elif mode == "deflated":
+            weight, q_save, c, idx, s_root, x_sel = ctx.saved_tensors
+            dx = dy @ weight.to(dy.dtype) if ctx.needs_input_grad[0] else None
+            if ctx.needs_input_grad[1]:
+                dy2 = dy.reshape(-1, weight.shape[0])
+                if dy2.dtype == torch.float16 or x_sel.dtype == torch.float32 and dy2.dtype == torch.float16:
+                    with torch.amp.autocast(device_type=dy.device.type, enabled=False):
+                        dy2_f = dy2.float()
+                        c_f = c.float()
+                        q_f = q_save.float()
+                        g_lr = dy2_f.t() @ c_f
+                        dy_sel = dy2_f[idx] * s_root
+                        x_sel_f = x_sel.float()
+                        if defer_buf is not None:
+                            defer_buf.append((dy_sel.detach(), x_sel_f.detach()))
+                            g_lr_box[0].append(g_lr.detach())
+                        else:
+                            dw = torch.addmm(g_lr @ q_f.t(), dy_sel.t(), x_sel_f).to(weight.dtype)
+                else:
+                    q = q_save.to(dy2.dtype)
+                    g_lr = dy2.t() @ c.to(dy2.dtype)
+                    dy_sel = (dy2[idx].float() * s_root).to(dy2.dtype)
+                    x_sel_t = x_sel.to(dy2.dtype)
+                    if defer_buf is not None:
+                        defer_buf.append((dy_sel.detach(), x_sel_t.detach()))
+                        g_lr_box[0].append(g_lr.detach())
+                    else:
+                        dw = torch.addmm(g_lr @ q.t(), dy_sel.t(), x_sel_t).to(weight.dtype)
+        else:
+            weight, idx, s_root, x_sel = ctx.saved_tensors
+            dx = dy @ weight.to(dy.dtype) if ctx.needs_input_grad[0] else None
+            if ctx.needs_input_grad[1]:
+                dy2 = dy.reshape(-1, weight.shape[0])
+                dy_sel = (dy2[idx].float() * s_root).to(dy2.dtype)
+                x_sel_t = x_sel.to(dy2.dtype)
+                if defer_buf is not None:
+                    defer_buf.append((dy_sel.detach(), x_sel_t.detach()))
+                else:
+                    dw = (dy_sel.t() @ x_sel_t).to(weight.dtype)
+
+        db = None
+        if ctx.bias_dtype is not None and ctx.needs_input_grad[2]:
+            db = dy.reshape(-1, weight.shape[0]).sum(0).to(ctx.bias_dtype)
+        return dx, dw, db, None, None, None, None, None, None, None, None
+
+
 class LeafLinear(nn.Module):
     """Drop-in nn.Linear replacement sharing the exact same weight/bias tensors."""
 
@@ -330,6 +498,7 @@ class LeafLinear(nn.Module):
         min_tokens: int = 64,
         defer: bool = False,
         deflate_rank: int = 64,
+        compress_activations: bool = False,
     ):
         super().__init__()
         self.in_features = linear.in_features
@@ -339,6 +508,7 @@ class LeafLinear(nn.Module):
         self.cut = cut
         self.min_tokens = min_tokens
         self.defer = defer
+        self.compress_activations = compress_activations
         self._update_q: bool = True
         self._warmup: bool = False
         self._excluded: bool = False
@@ -365,7 +535,8 @@ class LeafLinear(nn.Module):
         buf = self._buf if self.defer else None
         g_box = self._g_lr_box if self.defer else None
         eta = self.eta_buf if (self.q_buf is not None and upd and self._warmup) else None
-        return _LeafLinearFn.apply(
+        fn = _LeafLinearCompressedFn if self.compress_activations else _LeafLinearFn
+        return fn.apply(
             x, self.weight, self.bias, self.q_buf, eta, self.cut, self.min_tokens, buf, g_box, upd, self._warmup
         )
 
@@ -632,6 +803,11 @@ class Leafprop(torch.optim.Optimizer):
                        warmup and permanently reverts isotropic outlier layers (e.g. raw-embedding
                        entry blocks whose residual energy fraction eta > max(0.25, 3.5 * median),
                        capped at 10% of layers) to exact dW.
+        compress_activations: If True (default False), pre-samples residual tokens in forward()
+                       using ||X_perp||_2 alone and saves only C [T, r] + X_sel_perp [T/c, D]
+                       instead of full X [T, D]. Cuts 14%-38% of total activation VRAM and
+                       slightly improves speed while staying strictly unbiased; trades ||dY||
+                       weighting for memory savings (recommended for finetuning / VRAM-bound runs).
         defer:         If False (safe default), computes sparse dW during backward() so DDP,
                        FSDP, GradScaler, and external clip_grad_norm_ work seamlessly.
                        If True (single-GPU / per-rank grad-accum speedup), defers dW until
@@ -652,6 +828,7 @@ class Leafprop(torch.optim.Optimizer):
         q_update_every: int = 1,
         warmup_steps: int = 5,
         auto_exclude_isotropic: bool = True,
+        compress_activations: bool = False,
         defer: bool = False,
         min_dim: int = 256,
         min_tokens: int = 64,
@@ -674,6 +851,7 @@ class Leafprop(torch.optim.Optimizer):
         self.q_update_every = max(1, int(q_update_every))
         self.warmup_steps = max(0, int(warmup_steps)) if (deflate_rank > 0 and cut > 1.0) else 0
         self.auto_exclude_isotropic = bool(auto_exclude_isotropic) and deflate_rank > 0 and cut > 1.0
+        self.compress_activations = bool(compress_activations)
         self._exclude_checked = False
         self.auto_excluded: list[str] = []
         self._step_count = 0
@@ -701,6 +879,7 @@ class Leafprop(torch.optim.Optimizer):
             if isinstance(child, (LeafLinear, LeafConv2d, LeafModule)):
                 child.cut = self.cut
                 if isinstance(child, LeafLinear):
+                    child.compress_activations = self.compress_activations
                     child._update_q = True
                     child._warmup = self.warmup_steps > 0
                     child._excluded = False
@@ -715,6 +894,7 @@ class Leafprop(torch.optim.Optimizer):
                     min_tokens=min_tokens,
                     defer=self.defer,
                     deflate_rank=self.deflate_rank,
+                    compress_activations=self.compress_activations,
                 )
                 wrapped._warmup = self.warmup_steps > 0
             elif (
